@@ -1,0 +1,328 @@
+// windows.cby -- CabMail's other windows: one to write a message in, and
+// one for the accounts. Each is the main window's, which looks at what's
+// been asked of them (Asked) as it ticks over: Send pressed, an account
+// to add or remove.
+
+use gui
+use files
+use local accounts
+use local look
+
+// ---- writing a message
+
+object writer : gui.window {
+	gui.choice From
+	gui.entry To
+	gui.entry Cc
+	gui.entry Bcc
+	gui.entry Subject
+	gui.text_area Body
+	gui.label Files
+	gui.label Note
+	gui.button SendButton
+	list str Attached
+	str Asked          // "send" or "" (the main window takes it and sends)
+	list str Froms     // each account's "Name <address>", in From's order
+	int StartFrom      // the account it's from, to begin with
+	str StartTo
+	str StartCc
+	str StartSubject
+	str StartBody
+	bool Made
+
+	void build {
+		set_title "CabMail: writing"
+		set_size 720, 620
+		set_background "@card"
+		gui.row Top = add_row
+		SendButton = Top.add_button "Send"
+		SendButton.on_click send_pressed
+		gui.button Attach = Top.add_button "Attach a file"
+		Attach.on_click attach_pressed
+		gui.button Discard = Top.add_button "Discard"
+		Discard.on_click discard_pressed
+		Note = Top.add_label ""
+		gui.row FromRow = add_row
+		FromRow.add_label "From"
+		From = FromRow.add_choice
+		gui.row ToRow = add_row
+		ToRow.add_label "To"
+		To = ToRow.add_entry
+		gui.row CcRow = add_row
+		CcRow.add_label "Cc"
+		Cc = CcRow.add_entry
+		gui.row BccRow = add_row
+		BccRow.add_label "Bcc"
+		Bcc = BccRow.add_entry
+		gui.row SubjectRow = add_row
+		SubjectRow.add_label "Subject"
+		Subject = SubjectRow.add_entry
+		Subject.on_change titled
+		Body = add_text_area
+		Files = add_label ""
+		add_shortcut "Ctrl+Return", send_pressed
+		Made = true
+		fill
+	}
+
+	// what it begins with: set before it's shown (begin, then show)
+	void begin const list str &Accounts, int Account, const str &ToWho, const str &CcWho, const str &About, const str &Text {
+		Froms = Accounts.copy
+		StartFrom = Account
+		StartTo = ToWho.copy
+		StartCc = CcWho.copy
+		StartSubject = About.copy
+		StartBody = Text.copy
+		Attached.clear
+		Asked = ""
+		if Made {
+			fill
+		}
+	}
+
+	void fill {
+		// (a choice can't be emptied: accounts added since are added to it)
+		while From.count < Froms.length {
+			From.add_option Froms[From.count]
+		}
+		if StartFrom >= 0 && StartFrom < From.count {
+			From.set_selected StartFrom
+		}
+		To.set_text StartTo
+		Cc.set_text StartCc
+		Bcc.set_text ""
+		Subject.set_text StartSubject
+		Body.set_text StartBody
+		Files.set_text ""
+		Note.set_text ""
+		SendButton.set_enabled true
+		titled
+	}
+
+	void titled {
+		set_title Subject.text.length > 0 ? "CabMail: " + Subject.text : "CabMail: writing"
+	}
+
+	void send_pressed {
+		if To.text.trim.length == 0 && Cc.text.trim.length == 0 && Bcc.text.trim.length == 0 {
+			Note.set_text "Who's it to?"
+			return
+		}
+		if !To.text.contains("@") && !Cc.text.contains("@") && !Bcc.text.contains("@") {
+			Note.set_text "That isn't an email address."
+			return
+		}
+		Note.set_text "Sending…"
+		SendButton.set_enabled false
+		Asked = "send"
+	}
+
+	// what came of it: closed if it went, else why not
+	void sent const str &Problem {
+		if Problem.length == 0 {
+			hide
+			return
+		}
+		Note.set_text "It didn't go: " + Problem
+		SendButton.set_enabled true
+	}
+
+	void attach_pressed {
+		ask_open_file attach_chosen
+	}
+
+	void attach_chosen {
+		str P = chosen_file
+		if P.length > 0 && files.exists(P) {
+			Attached.add P
+			list str Names
+			for A in Attached {
+				list str Parts = A.split "/"
+				Names.add Parts[Parts.length - 1].copy
+			}
+			Files.set_text "Attached: " + Names.join(", ")
+		}
+	}
+
+	void discard_pressed {
+		hide
+	}
+}
+
+// ---- the accounts
+
+object accounts_window : gui.window {
+	gui.list Known
+	gui.entry Address
+	gui.entry Password
+	gui.entry Name
+	gui.entry Imap
+	gui.entry ImapPort
+	gui.entry Smtp
+	gui.entry SmtpPort
+	gui.text_area Signature
+	gui.label Note
+	gui.label SyncSaid
+	str SyncText
+	gui.button AddButton
+	gui.button RemoveButton
+	list account Shown
+	str Asked          // "add" (Pending, checked first), "remove" (Which), or ""
+	account Pending
+	str PendingPassword
+	int Which
+	bool Made
+
+	void build {
+		set_title "CabMail: accounts"
+		set_size 640, 640
+		set_background "@card"
+		add_label "Your accounts"
+		Known = add_list
+		Known.on_select picked
+		RemoveButton = add_button "Remove this account"
+		RemoveButton.on_click remove_pressed
+		add_separator
+		add_label "Add an account, or change the one picked"
+		gui.row R1 = add_row
+		R1.add_label "Email address"
+		Address = R1.add_entry
+		Address.on_change typed_address
+		gui.row R2 = add_row
+		R2.add_label "Password"
+		Password = R2.add_entry
+		gui.row R3 = add_row
+		R3.add_label "Called"
+		Name = R3.add_entry
+		gui.row R4 = add_row
+		R4.add_label "Mail from (IMAP)"
+		Imap = R4.add_entry
+		ImapPort = R4.add_entry
+		gui.row R5 = add_row
+		R5.add_label "Sent through (SMTP)"
+		Smtp = R5.add_entry
+		SmtpPort = R5.add_entry
+		add_label "Signature"
+		Signature = add_text_area
+		AddButton = add_button "Add"
+		AddButton.on_click add_pressed
+		Note = add_label "The servers are found from the address. The password's kept in your desktop's keyring."
+		add_separator
+		str Said = SyncText.copy
+		SyncSaid = add_label Said
+		Made = true
+		show_accounts
+	}
+
+	void say_sync const str &Text {
+		SyncText = Text.copy
+		if Made {
+			SyncSaid.set_text Text
+		}
+	}
+
+	void set_accounts const list account &All {
+		Shown = All.copy
+		if Made {
+			show_accounts
+		}
+	}
+
+	void show_accounts {
+		Known.clear
+		for A in Shown {
+			Known.add_item A.Name + ": " + A.Address
+		}
+		RemoveButton.set_enabled false
+		AddButton.set_text "Add"
+	}
+
+	void picked {
+		int I = Known.selected
+		RemoveButton.set_enabled I >= 0
+		if I < 0 || I >= Shown.length {
+			AddButton.set_text "Add"
+			return
+		}
+		account A = Shown[I].copy
+		Address.set_text A.Address
+		Password.set_text ""
+		Name.set_text A.Name
+		Imap.set_text A.ImapHost
+		ImapPort.set_text A.ImapPort.text
+		Smtp.set_text A.SmtpHost
+		SmtpPort.set_text A.SmtpPort.text
+		Signature.set_text A.Signature
+		AddButton.set_text "Save"
+		Note.set_text "A password left empty stays as it is."
+	}
+
+	// the servers guessed as the address is typed
+	void typed_address {
+		if Known.selected >= 0 {
+			return
+		}
+		account A = accounts.guess Address.text
+		Name.set_text A.Name
+		Imap.set_text A.ImapHost
+		ImapPort.set_text A.ImapPort.text
+		Smtp.set_text A.SmtpHost
+		SmtpPort.set_text A.SmtpPort.text
+		str Hint = accounts.password_hint A
+		Note.set_text Hint.length > 0 ? Hint : "The servers are found from the address. The password's kept in your desktop's keyring."
+	}
+
+	void add_pressed {
+		str Typed = Address.text.trim
+		if !Typed.contains("@") {
+			Note.set_text "That isn't an email address."
+			return
+		}
+		account A = accounts.guess Typed
+		int I = Known.selected
+		if I >= 0 && I < Shown.length {
+			A = Shown[I].copy
+			A.Address = Typed.copy
+		}
+		A.Name = Name.text.trim.length > 0 ? Name.text.trim : A.Name
+		A.ImapHost = Imap.text.trim
+		A.ImapPort = ImapPort.text.trim.is_int ? ImapPort.text.trim.to_long : 993
+		A.SmtpHost = Smtp.text.trim
+		A.SmtpPort = SmtpPort.text.trim.is_int ? SmtpPort.text.trim.to_long : 465
+		A.Signature = Signature.text
+		Pending = A
+		PendingPassword = Password.text
+		if PendingPassword.length == 0 && I >= 0 {
+			PendingPassword = accounts.password Pending.Address
+		}
+		if PendingPassword.length == 0 {
+			Note.set_text "What's its password?"
+			return
+		}
+		Note.set_text "Checking it can log in…"
+		AddButton.set_enabled false
+		Asked = "add"
+	}
+
+	// what came of checking it
+	void checked const str &Problem {
+		AddButton.set_enabled true
+		if Problem.length > 0 {
+			Note.set_text Problem
+			return
+		}
+		Note.set_text "Added: " + Pending.Address
+		Address.set_text ""
+		Password.set_text ""
+		Signature.set_text ""
+	}
+
+	void remove_pressed {
+		int I = Known.selected
+		if I < 0 || I >= Shown.length {
+			return
+		}
+		Which = I
+		Asked = "remove"
+	}
+}

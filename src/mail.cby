@@ -1,0 +1,378 @@
+// mail.cby -- what CabMail's window shows: folders and messages as they
+// came from the servers, a message's date read and written as people say
+// it, and text wrapped to fit.
+
+use json
+use time
+use shell
+use gui
+use local look
+
+// a folder of an account's
+struct folder {
+	int Acc           // which account (its place in the list)
+	str Name          // the server's: "INBOX", "[Gmail]/Sent Mail"
+	str Kind          // inbox, drafts, sent, archive, junk, bin, or "" for the rest
+	long Unread
+}
+
+// a message, as the list shows it
+struct mail {
+	int Acc
+	str Folder
+	long Uid
+	str Name          // who it's from, as people call them
+	str Address
+	str From          // "Ana Rossi <ana@example.com>"
+	str To
+	str Subject
+	str Date          // as it came: "Mon, 21 Dec 2026 09:42:00 +1100"
+	long When         // its seconds since 1970: newest first
+	bool Seen
+	bool Flagged
+	long Size
+	str ReplyTo
+	str Id            // its Message-ID
+}
+
+// what a folder's called in the folders' card, and its kind, from its name
+str mail.kind_of const str &Name {
+	str L = Name.lower
+	list str Parts = L.split "/"
+	str Last = Parts[Parts.length - 1].copy
+	if L == "inbox" {
+		return "inbox"
+	} else if Last == "sent" || Last == "sent items" || Last == "sent mail" || Last == "sent messages" {
+		return "sent"
+	} else if Last == "drafts" || Last == "draft" {
+		return "drafts"
+	} else if Last == "archive" || Last == "all mail" || Last == "archives" {
+		return "archive"
+	} else if Last == "junk" || Last == "spam" || Last == "junk e-mail" || Last == "bulk mail" {
+		return "junk"
+	} else if Last == "trash" || Last == "bin" || Last == "deleted items" || Last == "deleted messages" || Last == "deleted" {
+		return "bin"
+	}
+	return ""
+}
+
+str mail.folder_title const folder &F {
+	if F.Kind == "inbox" {
+		return "Inbox"
+	} else if F.Kind == "sent" {
+		return "Sent"
+	} else if F.Kind == "drafts" {
+		return "Drafts"
+	} else if F.Kind == "archive" {
+		return "Archive"
+	} else if F.Kind == "junk" {
+		return "Junk"
+	} else if F.Kind == "bin" {
+		return "Bin"
+	}
+	list str Parts = F.Name.split "/"
+	return Parts[Parts.length - 1].copy
+}
+
+// the order they're listed in: Inbox, Drafts, Sent, Archive, the rest, Junk, Bin
+int mail.kind_order const str &Kind {
+	list str Order = {"inbox", "drafts", "sent", "archive", "", "junk", "bin"}
+	for I in Order.length {
+		if Order[I] == Kind {
+			return (int)I
+		}
+	}
+	return 4
+}
+
+mail mail.from_json const json &J, int Acc, const str &Folder {
+	mail M
+	M.Acc = Acc
+	M.Folder = Folder.copy
+	M.Uid = J["uid"].long_or 0
+	M.Name = J["name"].str_or ""
+	M.Address = J["address"].str_or ""
+	M.From = J["from"].str_or ""
+	M.To = J["to"].str_or ""
+	M.Subject = J["subject"].str_or ""
+	M.Date = J["date"].str_or ""
+	M.When = mail.seconds_of M.Date
+	M.Seen = J["seen"].bool_or true
+	M.Flagged = J["flagged"].bool_or false
+	M.Size = J["size"].long_or 0
+	M.ReplyTo = J["reply_to"].str_or ""
+	M.Id = J["id"].str_or ""
+	if M.Name.length == 0 {
+		M.Name = M.Address.copy
+	}
+	if M.Subject.length == 0 {
+		M.Subject = "(no subject)"
+	}
+	return M
+}
+
+// ---- dates: "Mon, 21 Dec 2026 09:42:00 +1100" (RFC 5322's), as seconds
+// since 1970, and as the list writes them
+
+// days since 1970 of a year, month (1 to 12) and day
+long mail.days_from_civil long Year, long Month, long Day {
+	long Y = Month <= 2 ? Year - 1 : Year
+	long Era = (Y >= 0 ? Y : Y - 399) / 400
+	long Yoe = Y - Era * 400
+	long M = Month > 2 ? Month - 3 : Month + 9
+	long Doy = (153 * M + 2) / 5 + Day - 1
+	long Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy
+	return Era * 146097 + Doe - 719468
+}
+
+int mail.month_of const str &Word {
+	list str Months = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+	str W = Word.lower
+	for I in Months.length {
+		if W.starts_with Months[I] {
+			return (int)I + 1
+		}
+	}
+	return 0
+}
+
+// 0 if it can't be read
+long mail.seconds_of const str &Date {
+	str D = Date.trim
+	long Comma = D.find ","
+	if Comma >= 0 {
+		D = D[Comma + 1 to].trim
+	}
+	list str Words
+	for W in D.split " " {
+		if W.length > 0 {
+			Words.add W.copy
+		}
+	}
+	if Words.length < 4 || !Words[0].is_int || !Words[2].is_int {
+		return 0
+	}
+	long Day = Words[0].to_long
+	long Month = mail.month_of Words[1]
+	long Year = Words[2].to_long
+	if Year < 100 {
+		Year += 2000
+	}
+	list str Clock = Words[3].split ":"
+	if Month == 0 || Clock.length < 2 || !Clock[0].is_int || !Clock[1].is_int {
+		return 0
+	}
+	long Seconds = Clock.length > 2 && Clock[2].is_int ? Clock[2].to_long : 0
+	long Total = mail.days_from_civil(Year, Month, Day) * 86400 + Clock[0].to_long * 3600 + Clock[1].to_long * 60 + Seconds
+	// (its zone: +1100 is 11 hours ahead of UTC)
+	if Words.length > 4 && Words[4].length == 5 && (Words[4][0 to 0] == "+" || Words[4][0 to 0] == "-") && Words[4][1 to].is_int {
+		long Z = Words[4][1 to].to_long
+		long Off = (Z / 100) * 3600 + (Z % 100) * 60
+		Total = Words[4][0 to 0] == "+" ? Total - Off : Total + Off
+	}
+	return Total
+}
+
+// this computer's zone, as seconds ahead of UTC (asked once)
+long ZoneAhead = -1
+
+long mail.zone_ahead {
+	if ZoneAhead == -1 {
+		str Z = shell.run("date +%z 2>/dev/null").trim
+		ZoneAhead = 0
+		if Z.length == 5 && Z[1 to].is_int {
+			long N = Z[1 to].to_long
+			ZoneAhead = (N / 100) * 3600 + (N % 100) * 60
+			if Z[0 to 0] == "-" {
+				ZoneAhead = -ZoneAhead
+			}
+		}
+	}
+	return ZoneAhead
+}
+
+long mail.now_seconds {
+	return (long)time.now / 1000000000
+}
+
+str mail.two long N {
+	return N < 10 ? "0" + N.text : N.text
+}
+
+// "9:42" today, "Yesterday", "Mon" this week, "21 Dec" this year, "21 Dec 2025" before
+str mail.when_text long When {
+	if When <= 0 {
+		return ""
+	}
+	long Local = When + mail.zone_ahead
+	long Now = mail.now_seconds + mail.zone_ahead
+	long Day = Local / 86400
+	long Today = Now / 86400
+	if Day == Today {
+		long S = Local % 86400
+		return (S / 3600).text + ":" + mail.two((S % 3600) / 60)
+	} else if Day == Today - 1 {
+		return "Yesterday"
+	} else if Day > Today - 7 && Day < Today {
+		list str Week = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"}
+		return Week[Day % 7].copy
+	}
+	return mail.date_text Local, (Now / 86400 / 365) == (Day / 365)
+}
+
+// "21 Dec", or "21 Dec 2025", from local seconds
+str mail.date_text long Local, bool ThisYear {
+	long Z = Local / 86400 + 719468
+	long Era = (Z >= 0 ? Z : Z - 146096) / 146097
+	long Doe = Z - Era * 146097
+	long Yoe = (Doe - Doe / 1460 + Doe / 36524 - Doe / 146096) / 365
+	long Y = Yoe + Era * 400
+	long Doy = Doe - (365 * Yoe + Yoe / 4 - Yoe / 100)
+	long Mp = (5 * Doy + 2) / 153
+	long D = Doy - (153 * Mp + 2) / 5 + 1
+	long M = Mp < 10 ? Mp + 3 : Mp - 9
+	if M <= 2 {
+		Y++
+	}
+	list str Months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	str Out = D.text + " " + Months[M - 1]
+	if !ThisYear {
+		Out += " " + Y.text
+	}
+	return Out
+}
+
+// "Mon 21 Dec 2026, 9:42", for the message read
+str mail.full_when long When {
+	if When <= 0 {
+		return ""
+	}
+	long Local = When + mail.zone_ahead
+	long S = Local % 86400
+	return mail.date_text(Local, false) + ", " + (S / 3600).text + ":" + mail.two((S % 3600) / 60)
+}
+
+// ---- text
+
+// a message's HTML as plain text, near enough to read: tags out, the
+// blocks on lines of their own, the usual entities as themselves
+str mail.text_of_html const str &Html {
+	str Out
+	bool InTag = false
+	str Tag
+	bool Skipping = false     // inside <style> or <script>
+	for I in Html.length {
+		char C = Html[I]
+		if InTag {
+			if C == '>' {
+				InTag = false
+				str T = Tag.lower
+				if T.starts_with("style") || T.starts_with("script") || T.starts_with("head") {
+					Skipping = true
+				} else if T.starts_with("/style") || T.starts_with("/script") || T.starts_with("/head") {
+					Skipping = false
+				} else if T.starts_with("br") || T.starts_with("/p") || T.starts_with("/div") || T.starts_with("/tr") || T.starts_with("/h") || T.starts_with("/li") || T.starts_with("p ") || T == "p" {
+					Out += "\n"
+				}
+			} else {
+				Tag += C
+			}
+		} else if C == '<' {
+			InTag = true
+			Tag = ""
+		} else if !Skipping {
+			Out += C
+		}
+	}
+	Out = Out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace "\r", ""
+	// (no more than one blank line together)
+	list str Lines
+	int Blank = 0
+	for L in Out.split "\n" {
+		str T = L.trim
+		if T.length == 0 {
+			Blank++
+			if Blank > 1 {
+				continue
+			}
+		} else {
+			Blank = 0
+		}
+		Lines.add T
+	}
+	return Lines.join("\n").trim
+}
+
+// Text's lines wrapped to Width in the canvas's font now: each line of the
+// text as one or more
+list str mail.wrapped gui.canvas &C, const str &Text, double Width {
+	list str Out
+	for Line in Text.replace("\r", "").split "\n" {
+		if C.text_width(Line) <= Width {
+			Out.add Line.copy
+			continue
+		}
+		str Now
+		for Word in Line.split " " {
+			str Try = Now.length > 0 ? Now + " " + Word : Word.copy
+			if C.text_width(Try) <= Width || Now.length == 0 {
+				Now = Try
+				// (a word too long for a line on its own: cut)
+				while C.text_width(Now) > Width && Now.length > 1 {
+					long Cut = Now.length - 1
+					str Piece = Now[0 to Cut - 1]
+					while Cut > 1 && C.text_width(Piece) > Width {
+						Cut = Cut * 3 / 4
+						Piece = Now[0 to Cut - 1]
+					}
+					while Cut > 1 && look.inside_a_letter(Now, Cut) {
+						Cut--
+					}
+					Out.add Now[0 to Cut - 1]
+					Now = Now[Cut to]
+				}
+			} else {
+				Out.add Now.copy
+				Now = Word.copy
+			}
+		}
+		Out.add Now.copy
+	}
+	return Out
+}
+
+// two letters for someone, for their round picture: "Ana Rossi" AR
+str mail.initials const str &Name {
+	str Out
+	for W in Name.split " " {
+		if W.length > 0 && Out.length < 2 {
+			str First = W[0 to 0].upper
+			if First[0] >= 'A' && First[0] <= 'Z' {
+				Out += First
+			}
+		}
+	}
+	return Out.length > 0 ? Out : "?"
+}
+
+// a size as people say it: "88 KB"
+str mail.size_text long Bytes {
+	if Bytes < 1024 {
+		return Bytes.text + " bytes"
+	} else if Bytes < 1024 * 1024 {
+		return (Bytes / 1024).text + " KB"
+	}
+	return (Bytes / 1024 / 1024).text + " MB"
+}
+
+// the addresses in "Ana <ana@x.org>, bo@y.org": each as it's written
+list str mail.addresses const str &Text {
+	list str Out
+	for Part in Text.split "," {
+		str T = Part.trim
+		if T.contains "@" {
+			Out.add T.copy
+		}
+	}
+	return Out
+}

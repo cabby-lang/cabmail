@@ -1,0 +1,1295 @@
+// cabmail.cby -- CabMail, an email program for Cabpatch, in Cabby.
+//
+//	cabmail
+//
+// Cards on a see-through window, as the mockup has it: a bar along the top
+// (Write, the search, when it last checked), the accounts and their
+// folders down the left, a folder's messages, and the message being read.
+// The mail stays with each account's provider (IMAP), so every computer
+// sees the same folders and the same Sent; what's here is fetched as it's
+// wanted, each account's on a thread of its own, so the window never
+// waits on a server.
+//
+// Typing searches the messages listed (who from, the subject). Up and
+// Down move through them; Enter opens one. Ctrl+N writes a new one,
+// Ctrl+R replies, Ctrl+Shift+R replies to all, Ctrl+L forwards, Delete
+// puts it in the Bin, F5 checks for new mail now, Escape clears the
+// search (or, narrow, goes back to the list).
+
+use gui
+use json
+use time
+use shell
+use files
+use directories
+use desktop
+use local look
+use local accounts
+use local postman
+use local mail
+use local windows
+use local sync
+
+const int TOP = 52          // the bar
+const int FOLDERS = 210     // the folders' card
+const int LIST = 390        // the messages' card
+const int ROW = 60          // a message in the list
+const int FOLDER_ROW = 32
+const int PAD = 14
+const int WIDE_ENOUGH = 980 // narrower: the list, or the message, not both
+const int MOST = 80         // the newest so many of a folder are listed
+
+// what's under the mouse
+const int WRITE = 1
+const int SEARCH = 2
+const int CHECK = 3
+const int ACCOUNTS = 4
+const int FOLDER = 5
+const int MESSAGE = 6
+const int ACTION = 7
+const int ATTACHMENT = 8
+const int BACK = 9
+const int ADD_ACCOUNT = 10
+
+struct zone {
+	int Kind
+	int Index
+	str Does
+	double X
+	double Y
+	double W
+	double H
+}
+
+// a job waiting for an account's postman
+struct job {
+	str Kind
+	str Folder
+	long Uid
+	str To
+	int Which
+}
+
+object cabmail : gui.window {
+	gui.canvas C
+	list account Accounts
+	list postman Postmen
+	list bool Busy
+	list job Doing         // each account's job now
+	list list job Waiting  // and those after it
+	list folder Folders
+	int ViewAcc = -1       // the folder shown: -1 with "" is every inbox
+	str ViewFolder
+	list mail Listed       // the folder's messages, newest first
+	list int Shown         // those the search lets through, by their place in Listed
+	int Cursor = -1        // in Shown
+	int Open = -1          // in Listed: the message read
+	json Opened            // its text, its attachments
+	bool Loading
+	double ListScroll
+	double BodyScroll
+	str Typed              // the search
+	str Note               // a word in the bar: "Checked 9:42", "Couldn't reach…"
+	str Trouble            // why the last check didn't work ("" if it did)
+	list zone Zones
+	int Lit = -1           // the zone under the mouse
+	writer Writer
+	accounts_window AccountsWindow
+	int WriterAcc = -1     // the account sending what's written (busy with it)
+	int Adding = -1        // (the account being checked before it's added: its postman's place)
+	postman Checker        // checks an account can log in before it's added
+	bool CheckerBusy
+	list int Waits         // each account's folders asked for, but not come yet (0 or 1)
+	syncer Syncer          // the accounts synced with your other computers (through Cabweb's sync)
+	bool Syncing
+	str Synced             // how the last sync went, for the accounts window
+
+	void build {
+		set_title "CabMail"
+		set_size 1200, 760
+		// (CABMAIL_SIZE: "760x700", the tests' narrow window)
+		if shell.has "CABMAIL_SIZE" {
+			list str Wh = shell.get("CABMAIL_SIZE").split "x"
+			if Wh.length == 2 && Wh[0].is_int && Wh[1].is_int {
+				set_size Wh[0].to_int, Wh[1].to_int
+			}
+		}
+		set_background "transparent"
+		if !look.cards {
+			set_margin 0
+		}
+		C = add_canvas 0, 0
+		C.set_description "Your mail"
+		C.on_draw draw
+		C.on_click clicked
+		C.on_mouse_move moved
+		C.on_wheel wheeled
+		on_key typed
+		on_focus focused
+		every time.milliseconds(100), tick
+		every time.minutes(3), check_all
+		every time.minutes(10), sync_now
+		Accounts = accounts.load
+		set_up_postmen
+		check_all
+		sync_now
+	}
+
+	void focused {
+		C.redraw
+	}
+
+	// ---- the accounts' postmen
+
+	void set_up_postmen {
+		Postmen.clear
+		Busy.clear
+		Doing.clear
+		Waiting.clear
+		Waits.clear
+		for A in Accounts {
+			postman P
+			P.A = A.copy
+			P.Password = accounts.password A.Address
+			Postmen.add P
+			Busy.add false
+			Doing.add job{}
+			Waiting.add {}
+			Waits.add 0
+		}
+	}
+
+	bool any_busy const {
+		for B in Busy {
+			if B {
+				return true
+			}
+		}
+		return WriterAcc >= 0 || CheckerBusy
+	}
+
+	// a job for an account: done now, if its postman's free, else after
+	void job_for int Acc, const str &Kind, const str &Folder, long Uid, const str &To, int Which {
+		if Acc < 0 || Acc >= Postmen.length {
+			return
+		}
+		Waiting[Acc].add job{.Kind = Kind.copy, .Folder = Folder.copy, .Uid = Uid, .To = To.copy, .Which = Which}
+		next_job Acc
+	}
+
+	void next_job int Acc {
+		if Busy[Acc] || Waiting[Acc].length == 0 {
+			return
+		}
+		job J = Waiting[Acc][0].copy
+		Waiting[Acc].remove_at 0
+		Postmen[Acc].Job = J.Kind.copy
+		Postmen[Acc].Folder = J.Folder.copy
+		Postmen[Acc].Uid = J.Uid
+		Postmen[Acc].To = J.To.copy
+		Postmen[Acc].Which = J.Which
+		Postmen[Acc].Most = MOST
+		Doing[Acc] = J
+		Busy[Acc] = true
+		Postmen[Acc].start
+	}
+
+	// what's done, looked at as it ticks over
+	void tick {
+		bool Changed = false
+		for I in Postmen.length {
+			if Busy[I] && Postmen[I].is_done {
+				// (joined, so it can be started again)
+				Postmen[I].wait
+				Busy[I] = false
+				if WriterAcc == (int)I && Doing[I].Kind == "send" {
+					WriterAcc = -1
+					Writer.sent Postmen[I].Problem
+					if Postmen[I].Problem.length == 0 {
+						Note = "Sent"
+						refresh_if_showing (int)I, "sent"
+					}
+				} else {
+					came (int)I
+				}
+				Changed = true
+				next_job (int)I
+			}
+		}
+		if Syncing && Syncer.is_done {
+			Syncer.wait
+			Syncing = false
+			synced
+			Changed = true
+		}
+		if CheckerBusy && Checker.is_done {
+			Checker.wait
+			CheckerBusy = false
+			add_checked
+			Changed = true
+		}
+		// (what the other windows asked)
+		if Writer.Asked == "send" && WriterAcc < 0 {
+			Writer.Asked = ""
+			send_written
+		}
+		if AccountsWindow.Asked == "add" && !CheckerBusy {
+			AccountsWindow.Asked = ""
+			Checker.A = AccountsWindow.Pending.copy
+			Checker.Password = AccountsWindow.PendingPassword.copy
+			Checker.Job = "check"
+			CheckerBusy = true
+			Checker.start
+		} else if AccountsWindow.Asked == "remove" && !any_busy {
+			AccountsWindow.Asked = ""
+			remove_account AccountsWindow.Which
+			Changed = true
+		}
+		if Changed {
+			C.redraw
+		}
+	}
+
+	// a job's answer
+	void came int Acc {
+		str Out = Postmen[Acc].Out.copy
+		str Problem = Postmen[Acc].Problem.copy
+		job J = Doing[Acc].copy
+		if Problem.length > 0 {
+			Trouble = Accounts[Acc].Name + ": " + Problem
+			if J.Kind == "list" || J.Kind == "open" {
+				Loading = false
+			}
+			return
+		}
+		if J.Kind == "folders" {
+			Trouble = ""
+			Note = "Checked " + mail.when_text(mail.now_seconds)
+			got_folders Acc, Out
+			Waits[Acc] = 0
+		} else if J.Kind == "list" {
+			got_list Acc, J.Folder, Out
+		} else if J.Kind == "open" {
+			if Open >= 0 && Open < Listed.length && Listed[Open].Acc == Acc && Listed[Open].Uid == J.Uid && json.can_read(Out) {
+				Opened = json.read Out
+				if !Listed[Open].Seen {
+					// (its folder's count, one fewer, till the next check)
+					str In = Listed[Open].Folder.copy
+					for F in Folders.length {
+						if Folders[F].Acc == Acc && Folders[F].Name == In && Folders[F].Unread > 0 {
+							Folders[F].Unread -= 1
+						}
+					}
+				}
+				Listed[Open].Seen = true
+				Loading = false
+				BodyScroll = 0.0
+			}
+		} else if J.Kind == "attachment" {
+			Note = "Saved in Downloads"
+			desktop.open J.To
+		} else if J.Kind == "move" || J.Kind == "delete" {
+			job_for Acc, "folders", "", 0, "", 0
+		}
+	}
+
+	// ---- folders
+
+	void got_folders int Acc, const str &Out {
+		if !json.can_read(Out) {
+			return
+		}
+		json J = json.read Out
+		// (this account's taken out, and put back as they are now)
+		list folder Kept
+		for F in Folders {
+			if F.Acc != Acc {
+				Kept.add F.copy
+			}
+		}
+		list folder Mine
+		for I in J.length {
+			str Name = J[I]["name"].str_or ""
+			// (Gmail's "[Gmail]" holds the others, and holds nothing itself)
+			if Name.length == 0 || Name == "[Gmail]" || Name == "[Google Mail]" {
+				continue
+			}
+			Mine.add folder{.Acc = Acc, .Name = Name.copy, .Kind = mail.kind_of(Name), .Unread = J[I]["unread"].long_or(0)}
+		}
+		// (Inbox, Drafts, Sent, Archive, the rest by name, Junk, Bin)
+		for Pass in 7 {
+			for F in Mine {
+				if mail.kind_order(F.Kind) == (int)Pass {
+					Kept.add F.copy
+				}
+			}
+		}
+		Folders = Kept
+		// the folder shown is listed again, as it may have changed
+		if ViewFolder.length == 0 && ViewAcc < 0 {
+			list str Inboxes
+			for F in Folders {
+				if F.Acc == Acc && F.Kind == "inbox" {
+					Inboxes.add F.Name.copy
+				}
+			}
+			for Name in Inboxes {
+				job_for Acc, "list", Name, 0, "", 0
+			}
+		} else if ViewAcc == Acc {
+			str Name = ViewFolder.copy
+			job_for Acc, "list", Name, 0, "", 0
+		}
+	}
+
+	// every account's folders asked for again (and with them, the folder shown)
+	void check_all {
+		for I in Accounts.length {
+			if Waits[I] == 0 {
+				Waits[I] = 1
+				job_for (int)I, "folders", "", 0, "", 0
+			}
+		}
+		if Accounts.length > 0 {
+			Note = "Checking…"
+		}
+		C.redraw
+	}
+
+	void refresh_if_showing int Acc, const str &Kind {
+		job_for Acc, "folders", "", 0, "", 0
+	}
+
+	long unread_inboxes const {
+		long N = 0
+		for F in Folders {
+			if F.Kind == "inbox" {
+				N += F.Unread
+			}
+		}
+		return N
+	}
+
+	// a folder chosen: -1 for every inbox
+	void show_folder int Acc, const str &Name {
+		ViewAcc = Acc
+		ViewFolder = Name.copy
+		Listed.clear
+		Shown.clear
+		Cursor = -1
+		Open = -1
+		ListScroll = 0.0
+		Loading = true
+		if Acc < 0 {
+			list folder Inboxes
+			for F in Folders {
+				if F.Kind == "inbox" {
+					Inboxes.add F.copy
+				}
+			}
+			for F in Inboxes {
+				job_for F.Acc, "list", F.Name, 0, "", 0
+			}
+		} else {
+			job_for Acc, "list", Name, 0, "", 0
+		}
+		C.redraw
+	}
+
+	// ---- the list
+
+	void got_list int Acc, const str &Folder, const str &Out {
+		if !json.can_read(Out) {
+			return
+		}
+		bool Mine = (ViewAcc < 0 && ViewFolder.length == 0 && mail.kind_of(Folder) == "inbox") || (ViewAcc == Acc && ViewFolder == Folder)
+		if !Mine {
+			return
+		}
+		// (what was open stays open, and where the cursor was)
+		long OpenUid = Open >= 0 && Open < Listed.length ? Listed[Open].Uid : -1
+		int OpenAcc = Open >= 0 && Open < Listed.length ? Listed[Open].Acc : -1
+		list mail Kept
+		for M in Listed {
+			if M.Acc != Acc || M.Folder != Folder {
+				Kept.add M.copy
+			}
+		}
+		json J = json.read Out
+		for I in J.length {
+			Kept.add mail.from_json(J[I], Acc, Folder)
+		}
+		// newest first
+		list mail Sorted
+		while Kept.length > 0 {
+			int Best = 0
+			for I in Kept.length {
+				// (newest first: by its date, then by its number, the later the newer)
+				if Kept[I].When > Kept[Best].When || (Kept[I].When == Kept[Best].When && Kept[I].Acc == Kept[Best].Acc && Kept[I].Uid > Kept[Best].Uid) {
+					Best = (int)I
+				}
+			}
+			Sorted.add Kept[Best].copy
+			Kept.remove_at Best
+		}
+		Listed = Sorted
+		Open = -1
+		for I in Listed.length {
+			if Listed[I].Uid == OpenUid && Listed[I].Acc == OpenAcc {
+				Open = (int)I
+			}
+		}
+		Loading = false
+		filter
+	}
+
+	// the search: who it's from and the subject
+	void filter {
+		Shown.clear
+		str T = Typed.lower
+		for I in Listed.length {
+			if T.length == 0 || Listed[I].Name.lower.contains(T) || Listed[I].Address.lower.contains(T) || Listed[I].Subject.lower.contains(T) {
+				Shown.add (int)I
+			}
+		}
+		Cursor = -1
+		for I in Shown.length {
+			if Shown[I] == Open {
+				Cursor = (int)I
+			}
+		}
+		if Cursor < 0 && Shown.length > 0 && Typed.length > 0 {
+			Cursor = 0
+		}
+		C.redraw
+	}
+
+	void open_message int Index {
+		if Index < 0 || Index >= Listed.length {
+			return
+		}
+		Open = Index
+		json Nothing
+		Opened = Nothing
+		Loading = true
+		BodyScroll = 0.0
+		mail M = Listed[Index].copy
+		job_for M.Acc, "open", M.Folder, M.Uid, "", 0
+		C.redraw
+	}
+
+	// the open message's account's folder of a kind ("" if there's none)
+	str folder_of_kind int Acc, const str &Kind const {
+		for F in Folders {
+			if F.Acc == Acc && F.Kind == Kind {
+				return F.Name.copy
+			}
+		}
+		return ""
+	}
+
+	// Archive and Bin: moved there (Bin with none: deleted), and gone from the list
+	void put_away const str &Kind {
+		if Open < 0 || Open >= Listed.length {
+			return
+		}
+		mail M = Listed[Open].copy
+		str To = folder_of_kind M.Acc, Kind
+		if To == M.Folder {
+			return
+		}
+		if To.length > 0 {
+			job_for M.Acc, "move", M.Folder, M.Uid, To, 0
+		} else if Kind == "bin" {
+			job_for M.Acc, "delete", M.Folder, M.Uid, "", 0
+		} else {
+			Note = "There's no Archive folder"
+			C.redraw
+			return
+		}
+		Listed.remove_at Open
+		Open = -1
+		filter
+		// (the next one down is open now, as a mail program does)
+		if Cursor < 0 && Shown.length > 0 {
+			C.redraw
+		}
+	}
+
+	// ---- writing
+
+	list str from_lines const {
+		list str Out
+		for A in Accounts {
+			Out.add A.Name + " <" + A.Address + ">"
+		}
+		return Out
+	}
+
+	// the account a message is written from: the one it came to, else the first
+	int writing_account const {
+		if Open >= 0 && Open < Listed.length {
+			return Listed[Open].Acc
+		}
+		if ViewAcc >= 0 {
+			return ViewAcc
+		}
+		return 0
+	}
+
+	str signature_of int Acc const {
+		if Acc >= 0 && Acc < Accounts.length && Accounts[Acc].Signature.length > 0 {
+			return "\n\n-- \n" + Accounts[Acc].Signature
+		}
+		return ""
+	}
+
+	void write_new {
+		if Accounts.length == 0 {
+			open_accounts
+			return
+		}
+		int Acc = writing_account
+		Writer.begin from_lines, Acc, "", "", "", signature_of(Acc)
+		Writer.show
+	}
+
+	// Reply, Reply all and Forward: the message quoted, under where it's written
+	void respond const str &How {
+		if Open < 0 || Open >= Listed.length || Accounts.length == 0 {
+			return
+		}
+		mail M = Listed[Open].copy
+		int Acc = M.Acc
+		str Text = Opened.is_lookup ? Opened["text"].str_or("") : ""
+		if Text.length == 0 && Opened.is_lookup {
+			Text = mail.text_of_html Opened["html"].str_or("")
+		}
+		str Quoted
+		for L in Text.replace("\r", "").split "\n" {
+			Quoted += "> " + L + "\n"
+		}
+		str About = M.Subject.copy
+		str ToWho
+		str CcWho
+		str Body
+		if How == "forward" {
+			if !About.lower.starts_with("fwd:") {
+				About = "Fwd: " + About
+			}
+			Body = signature_of(Acc) + "\n\n---------- Forwarded message ----------\nFrom: " + M.From + "\nDate: " + M.Date + "\nSubject: " + M.Subject + "\nTo: " + M.To + "\n\n" + Text
+		} else {
+			if !About.lower.starts_with("re:") {
+				About = "Re: " + About
+			}
+			ToWho = M.ReplyTo.length > 0 ? M.ReplyTo.copy : M.From.copy
+			if How == "all" {
+				// (everyone it was to and copied to, but whoever's writing)
+				list str Others
+				str Cc = Opened.is_lookup ? Opened["cc"].str_or("") : ""
+				for Who in mail.addresses M.To + "," + Cc {
+					if !Who.lower.contains(Accounts[Acc].Address.lower) {
+						Others.add Who.copy
+					}
+				}
+				CcWho = Others.join ", "
+			}
+			Body = signature_of(Acc) + "\n\nOn " + mail.full_when(M.When) + ", " + M.Name + " wrote:\n" + Quoted
+		}
+		Writer.begin from_lines, Acc, ToWho, CcWho, About, Body
+		Writer.show
+	}
+
+	void send_written {
+		int Acc = Writer.From.selected
+		if Acc < 0 || Acc >= Postmen.length {
+			Writer.sent "Which account is it from?"
+			return
+		}
+		if Busy[Acc] {
+			// (its postman's busy: asked again on the next tick)
+			Writer.Asked = "send"
+			return
+		}
+		str Sent = folder_of_kind Acc, "sent"
+		postman &P = Postmen[Acc]
+		P.Job = "send"
+		P.From = Accounts[Acc].Name.length > 0 ? Accounts[Acc].Name + " <" + Accounts[Acc].Address + ">" : Accounts[Acc].Address.copy
+		P.Recipients = mail.addresses Writer.To.text
+		P.Copied = mail.addresses Writer.Cc.text
+		P.Hidden = mail.addresses Writer.Bcc.text
+		P.Subject = Writer.Subject.text
+		P.Text = Writer.Body.text
+		P.Attached = Writer.Attached.copy
+		P.SentFolder = Sent
+		Doing[Acc] = job{.Kind = "send"}
+		Busy[Acc] = true
+		WriterAcc = Acc
+		P.start
+	}
+
+	// ---- syncing the accounts
+
+	void sync_now {
+		if Syncing || !Syncer.load {
+			if !Syncing {
+				Synced = "Your accounts sync with your other computers where Cabweb syncs: set it up in Cabweb's Sync page."
+				AccountsWindow.say_sync Synced
+			}
+			return
+		}
+		Syncer.Mine = Accounts.copy
+		Syncer.Passwords.clear
+		for A in Accounts {
+			Syncer.Passwords.add accounts.password(A.Address)
+		}
+		Syncer.Gone = sync.load_removed
+		Syncing = true
+		Syncer.start
+	}
+
+	void synced {
+		if Syncer.Problem.length > 0 {
+			Synced = "Couldn't sync: " + Syncer.Problem
+			AccountsWindow.say_sync Synced
+			return
+		}
+		Synced = "Synced with your other computers at " + mail.when_text(mail.now_seconds)
+		AccountsWindow.say_sync Synced
+		if !Syncer.Changed {
+			return
+		}
+		if any_busy {
+			// (fetching: put here on the next sync, or by the one after this)
+			after time.seconds(20), sync_now
+			return
+		}
+		for I in Syncer.Merged.length {
+			if Syncer.MergedPasswords[I].length > 0 {
+				accounts.keep_password Syncer.Merged[I].Address, Syncer.MergedPasswords[I]
+			}
+		}
+		Accounts = Syncer.Merged.copy
+		accounts.save Accounts
+		sync.save_removed Syncer.MergedGone
+		Folders.clear
+		set_up_postmen
+		AccountsWindow.set_accounts Accounts
+		show_folder -1, ""
+		check_all
+	}
+
+	// ---- accounts
+
+	void open_accounts {
+		AccountsWindow.set_accounts Accounts
+		AccountsWindow.show
+	}
+
+	void add_checked {
+		if Checker.Problem.length > 0 {
+			AccountsWindow.checked Checker.Problem
+			return
+		}
+		str Why = accounts.keep_password Checker.A.Address, Checker.Password
+		if Why.length > 0 {
+			AccountsWindow.checked Why
+			return
+		}
+		if any_busy {
+			AccountsWindow.checked "Busy fetching mail: press Add again in a moment."
+			return
+		}
+		account A = Checker.A.copy
+		A.Changed = mail.now_seconds * 1000
+		bool Replaced = false
+		for I in Accounts.length {
+			if Accounts[I].Address == A.Address {
+				Accounts[I] = A.copy
+				Replaced = true
+			}
+		}
+		if !Replaced {
+			Accounts.add A.copy
+		}
+		accounts.save Accounts
+		Folders.clear
+		set_up_postmen
+		AccountsWindow.checked ""
+		AccountsWindow.set_accounts Accounts
+		show_folder -1, ""
+		check_all
+		sync_now
+	}
+
+	void remove_account int Which {
+		if Which < 0 || Which >= Accounts.length {
+			return
+		}
+		accounts.forget_password Accounts[Which].Address
+		// (remembered as removed, so another computer's sync doesn't bring it back)
+		list removed Gone = sync.load_removed
+		Gone.add removed{.Address = Accounts[Which].Address.copy, .Changed = mail.now_seconds * 1000}
+		sync.save_removed Gone
+		Accounts.remove_at Which
+		accounts.save Accounts
+		Folders.clear
+		set_up_postmen
+		AccountsWindow.set_accounts Accounts
+		show_folder -1, ""
+		check_all
+		sync_now
+	}
+
+	// ---- the layout
+
+	bool wide const {
+		return C.width >= WIDE_ENOUGH
+	}
+
+	double gap const {
+		return look.gap
+	}
+
+	// where the list and the message are: x and width
+	double list_x const {
+		return (double)FOLDERS + gap
+	}
+
+	double list_w const {
+		if wide {
+			return (double)LIST
+		}
+		return (double)C.width - list_x
+	}
+
+	double read_x const {
+		return wide ? list_x + list_w + gap : list_x
+	}
+
+	double read_w const {
+		return (double)C.width - read_x
+	}
+
+	double body_top const {
+		return (double)TOP + gap
+	}
+
+	double body_h const {
+		return (double)C.height - body_top
+	}
+
+	// narrow, with a message open: it's shown in the list's place
+	bool reading_alone const {
+		return !wide && Open >= 0
+	}
+
+	str edge const {
+		return has_focus ? ACCENT.copy : BORDER.copy
+	}
+
+	void zone_at int Kind, int Index, const str &Does, double X, double Y, double W, double H {
+		Zones.add zone{.Kind = Kind, .Index = Index, .Does = Does.copy, .X = X, .Y = Y, .W = W, .H = H}
+	}
+
+	// whether the zone at Zones' place I is lit (the mouse is over it)
+	bool lit int Kind, int Index const {
+		if Lit < 0 || Lit >= Zones.length {
+			return false
+		}
+		return Zones[Lit].Kind == Kind && Zones[Lit].Index == Index
+	}
+
+	// ---- drawing
+
+	void draw {
+		Zones.clear
+		C.fill_with look.window_fill
+		draw_bar
+		draw_folders
+		if Accounts.length == 0 {
+			draw_welcome
+			return
+		}
+		if !reading_alone {
+			draw_list
+		}
+		if wide || reading_alone {
+			draw_message
+		}
+	}
+
+	// a button with an icon and words: Width wide, 34 high
+	void button double X, double Y, double W, const str &Icon, const str &Words, bool Main, int Kind, int Index, const str &Does {
+		bool On = lit Kind, Index
+		C.set_color Main ? ACCENT.copy : (On ? BORDER.copy : FIELD.copy)
+		C.fill_round_rectangle X, Y, W, 34.0, look.control_radius
+		str Ink = Main ? ON_ACCENT.copy : TEXT.copy
+		double Tx = X + 12.0
+		if Icon.length > 0 {
+			look.icon C, Icon, X + 10.0, Y + 8.0, 18.0, Ink
+			Tx = X + 34.0
+		}
+		C.set_font Main ? "Sans Bold 13" : "Sans 13"
+		C.set_color Ink
+		C.write Tx, Y + 9.0, Words
+		zone_at Kind, Index, Does, X, Y, W, 34.0
+	}
+
+	void draw_bar {
+		double W = (double)C.width
+		str E = edge
+		look.card_edged C, 0.0, 0.0, W, (double)TOP, E
+		button 9.0, 9.0, 96.0, "write", "Write", true, WRITE, 0, ""
+		// the search
+		double Sx = 117.0
+		double Sw = W - Sx - 330.0
+		if Sw > 520.0 {
+			Sw = 520.0
+		}
+		if Sw > 120.0 {
+			C.set_color FIELD
+			C.fill_round_rectangle Sx, 9.0, Sw, 34.0, look.control_radius
+			look.icon C, "search", Sx + 10.0, 18.0, 16.0, SUBTEXT
+			C.set_font "Sans 13"
+			C.set_color Typed.length > 0 ? TEXT.copy : SUBTEXT.copy
+			C.write Sx + 34.0, 18.0, look.fitted(C, Typed.length > 0 ? Typed + "▏" : "Search: who from, or the subject", Sw - 44.0)
+			zone_at SEARCH, 0, "", Sx, 9.0, Sw, 34.0
+		}
+		// at the right: how the last check went, Check now, Accounts
+		double Ax = W - 9.0 - 100.0
+		button Ax, 9.0, 100.0, "account", "Accounts", false, ACCOUNTS, 0, ""
+		double Cx = Ax - 8.0 - 110.0
+		button Cx, 9.0, 110.0, "sync", "Check now", false, CHECK, 0, ""
+		str Said = Trouble.length > 0 ? "Couldn't check" : Note.copy
+		if Said.length > 0 && Cx - 8.0 > Sx + Sw + 20.0 {
+			C.set_font "Sans Bold 12"
+			double Tw = C.text_width(Said) + 24.0
+			double Bx = Cx - 10.0 - Tw
+			if Bx > Sx + Sw + 8.0 {
+				str Colour = Trouble.length > 0 ? DANGER.copy : GOOD.copy
+				C.set_color Colour
+				C.round_rectangle Bx, 14.0, Tw, 24.0, 12.0
+				C.write Bx + 12.0, 19.0, Said
+			}
+		}
+	}
+
+
+
+	void draw_folders {
+		double Y0 = body_top
+		double H = body_h
+		str E = edge
+		look.card_edged C, 0.0, Y0, (double)FOLDERS, H, E
+		double Y = Y0 + 10.0
+		C.clip 0.0, Y0, (double)FOLDERS, H
+		// every inbox
+		folder_row Y, "inbox", "All inboxes", unread_inboxes, ViewAcc < 0 && ViewFolder.length == 0, -1
+		Y += (double)FOLDER_ROW + 2.0
+		for A in Accounts.length {
+			C.set_font "Sans Bold 11"
+			C.set_color SUBTEXT
+			Y += 10.0
+			C.write 18.0, Y, look.fitted(C, Accounts[A].Name.upper, (double)FOLDERS - 36.0)
+			Y += 20.0
+			for I in Folders.length {
+				if Folders[I].Acc == (int)A {
+					str Icon = Folders[I].Kind == "inbox" ? "inbox" : (Folders[I].Kind == "sent" ? "send" : (Folders[I].Kind == "drafts" ? "drafts" : (Folders[I].Kind == "archive" ? "archive" : (Folders[I].Kind == "junk" ? "junk" : (Folders[I].Kind == "bin" ? "trash" : "folder")))))
+					long Count = Folders[I].Kind == "sent" || Folders[I].Kind == "bin" || Folders[I].Kind == "archive" ? 0 : Folders[I].Unread
+					folder_row Y, Icon, mail.folder_title(Folders[I]), Count, ViewAcc == (int)A && ViewFolder == Folders[I].Name, (int)I
+					Y += (double)FOLDER_ROW + 2.0
+				}
+			}
+		}
+		C.unclip
+	}
+
+	void folder_row double Y, const str &Icon, const str &Title, long Count, bool Chosen, int Index {
+		double X = 8.0
+		double W = (double)FOLDERS - 16.0
+		bool On = lit FOLDER, Index
+		if Chosen || On {
+			C.set_color Chosen ? ACCENT.copy : BORDER.copy
+			C.fill_round_rectangle X, Y, W, (double)FOLDER_ROW, look.control_radius
+		}
+		str Ink = Chosen ? ON_ACCENT.copy : TEXT.copy
+		look.icon C, Icon, X + 8.0, Y + 7.0, 18.0, Chosen ? ON_ACCENT.copy : SUBTEXT.copy
+		C.set_font Chosen ? "Sans Bold 13" : "Sans 13"
+		C.set_color Ink
+		C.write X + 34.0, Y + 8.0, look.fitted(C, Title, W - 80.0)
+		if Count > 0 {
+			str N = Count.text
+			C.set_color Chosen ? ON_ACCENT.copy : SUBTEXT.copy
+			C.write X + W - 10.0 - C.text_width(N), Y + 8.0, N
+		}
+		zone_at FOLDER, Index, "", X, Y, W, (double)FOLDER_ROW
+	}
+
+	void draw_list {
+		double X = list_x
+		double Y0 = body_top
+		double W = list_w
+		double H = body_h
+		str E = edge
+		look.card_edged C, X, Y0, W, H, E
+		C.clip X + 2.0, Y0 + 2.0, W - 4.0, H - 4.0
+		if Shown.length == 0 {
+			C.set_font "Sans 13"
+			C.set_color SUBTEXT
+			str Said = Loading ? "Fetching…" : (Typed.length > 0 ? "Nothing here matches “" + Typed + "”" : "Nothing in this folder")
+			look.write_centered C, X + W / 2.0, Y0 + 40.0, Said
+		}
+		double Y = Y0 + 6.0 - ListScroll
+		bool Many = ViewAcc < 0 && Accounts.length > 1
+		for S in Shown.length {
+			if Y + (double)ROW >= Y0 && Y <= Y0 + H {
+				mail M = Listed[Shown[S]].copy
+				bool Chosen = Shown[S] == Open
+				bool Here = (int)S == Cursor
+				if Chosen || Here || lit(MESSAGE, (int)S) {
+					C.set_color Chosen ? FIELD.copy : BORDER.copy
+					if Chosen && Here {
+						C.set_color FIELD
+					}
+					C.fill_round_rectangle X + 6.0, Y, W - 12.0, (double)ROW - 2.0, look.control_radius
+					if Here && !Chosen {
+						C.set_color ACCENT
+						C.set_line_width 1.5
+						C.round_rectangle X + 6.5, Y + 0.5, W - 13.0, (double)ROW - 3.0, look.control_radius
+					}
+				}
+				if !M.Seen {
+					C.set_color ACCENT
+					C.fill_circle X + 18.0, Y + 16.0, 4.0
+				}
+				str When = mail.when_text M.When
+				C.set_font "Sans 12"
+				double Ww = C.text_width When
+				C.set_color SUBTEXT
+				C.write X + W - 18.0 - Ww, Y + 10.0, When
+				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+				C.set_color TEXT
+				str Who = Many ? M.Name + " · " + Accounts[M.Acc].Name : M.Name.copy
+				C.write X + 30.0, Y + 9.0, look.fitted(C, Who, W - 60.0 - Ww)
+				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+				C.set_color M.Seen ? SUBTEXT.copy : TEXT.copy
+				C.write X + 30.0, Y + 31.0, look.fitted(C, M.Subject, W - 48.0)
+				zone_at MESSAGE, (int)S, "", X + 6.0, Y, W - 12.0, (double)ROW - 2.0
+			}
+			Y += (double)ROW
+		}
+		C.unclip
+	}
+
+	void draw_welcome {
+		double X = list_x
+		double Y0 = body_top
+		double W = (double)C.width - X
+		double H = body_h
+		str E = edge
+		look.card_edged C, X, Y0, W, H, E
+		C.set_font "Sans Bold 22"
+		C.set_color TEXT
+		C.write X + 40.0, Y0 + 40.0, "Welcome to CabMail"
+		C.set_font "Sans 14"
+		C.set_color SUBTEXT
+		C.write X + 40.0, Y0 + 80.0, "Add your email account to begin. Your mail stays with your provider,"
+		C.write X + 40.0, Y0 + 102.0, "so every computer sees the same folders, and what you've sent."
+		button X + 40.0, Y0 + 140.0, 160.0, "account", "Add an account", true, ADD_ACCOUNT, 0, ""
+	}
+
+	void draw_message {
+		double X = read_x
+		double Y0 = body_top
+		double W = read_w
+		double H = body_h
+		str E = edge
+		look.card_edged C, X, Y0, W, H, E
+		if Open < 0 || Open >= Listed.length {
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			look.write_centered C, X + W / 2.0, Y0 + H / 2.0 - 10.0, Listed.length > 0 ? "Pick a message to read it" : ""
+			return
+		}
+		mail M = Listed[Open].copy
+		double L = X + 28.0
+		double Y = Y0 + 20.0
+		// the actions
+		double Bx = L
+		if !wide {
+			button Bx, Y, 80.0, "left", "Back", false, BACK, 0, ""
+			Bx += 88.0
+		}
+		button Bx, Y, 86.0, "reply", "Reply", false, ACTION, 0, "reply"
+		Bx += 94.0
+		button Bx, Y, 104.0, "reply_all", "Reply all", false, ACTION, 1, "all"
+		Bx += 112.0
+		button Bx, Y, 100.0, "forward", "Forward", false, ACTION, 2, "forward"
+		double Rx = X + W - 28.0 - 80.0
+		if Rx > Bx + 110.0 {
+			button Rx, Y, 80.0, "trash", "Bin", false, ACTION, 4, "bin"
+			Rx -= 102.0
+			if !(folder_of_kind(M.Acc, "archive") == M.Folder) {
+				button Rx, Y, 94.0, "archive", "Archive", false, ACTION, 3, "archive"
+			}
+		}
+		Y += 54.0
+		// the subject, who it's from, to whom, when
+		C.set_font "Sans Bold 20"
+		C.set_color TEXT
+		list str Heads = mail.wrapped C, M.Subject, W - 56.0
+		for Line in Heads {
+			if Heads.length > 2 && Y > Y0 + 140.0 {
+				break
+			}
+			C.write L, Y, Line
+			Y += 28.0
+		}
+		Y += 6.0
+		C.set_color ACCENT
+		C.fill_circle L + 18.0, Y + 18.0, 18.0
+		C.set_font "Sans Bold 13"
+		C.set_color ON_ACCENT
+		look.write_centered C, L + 18.0, Y + 10.0, mail.initials(M.Name)
+		C.set_color TEXT
+		C.write L + 48.0, Y + 1.0, look.fitted(C, M.Name, W * 0.5)
+		double Nw = C.text_width look.fitted(C, M.Name, W * 0.5)
+		C.set_font "Sans 13"
+		C.set_color SUBTEXT
+		C.write L + 56.0 + Nw, Y + 1.0, look.fitted(C, M.Address, W - 140.0 - Nw - 180.0)
+		str To = "To " + M.To
+		C.write L + 48.0, Y + 21.0, look.fitted(C, To, W - 120.0 - 180.0)
+		str When = mail.full_when M.When
+		C.write X + W - 28.0 - C.text_width(When), Y + 1.0, When
+		Y += 52.0
+		C.set_color BORDER
+		C.fill_rectangle L, Y, W - 56.0, 1.0
+		Y += 16.0
+		// the attachments, along the bottom; the text, above them, scrolled
+		double Foot = Y0 + H - 16.0
+		json Files = Opened.is_lookup ? Opened["attachments"].copy : json.list
+		if Files.is_list && Files.length > 0 {
+			Foot -= 40.0
+			double Ax = L
+			C.set_font "Sans 12"
+			for I in Files.length {
+				str Name = Files[I]["name"].str_or "attachment"
+				str Size = mail.size_text Files[I]["size"].long_or(0)
+				double Aw = C.text_width(Name) + C.text_width(Size) + 54.0
+				if Ax + Aw > X + W - 28.0 {
+					break
+				}
+				C.set_color lit(ATTACHMENT, (int)I) ? BORDER.copy : FIELD.copy
+				C.fill_round_rectangle Ax, Foot, Aw, 32.0, look.control_radius
+				look.icon C, "paperclip", Ax + 8.0, Foot + 8.0, 16.0, SUBTEXT
+				C.set_color TEXT
+				C.write Ax + 30.0, Foot + 9.0, Name
+				C.set_color SUBTEXT
+				C.write Ax + 36.0 + C.text_width(Name), Foot + 9.0, Size
+				zone_at ATTACHMENT, (int)I, "", Ax, Foot, Aw, 32.0
+				Ax += Aw + 8.0
+			}
+			Foot -= 8.0
+		}
+		C.clip L, Y, W - 56.0, Foot - Y
+		C.set_font "Sans 14"
+		if !Opened.is_lookup {
+			C.set_color SUBTEXT
+			C.write L, Y, Loading ? "Fetching…" : ""
+		} else {
+			str Text = Opened["text"].str_or ""
+			if Text.trim.length == 0 {
+				Text = mail.text_of_html Opened["html"].str_or("")
+			}
+			double Ty = Y - BodyScroll
+			for Line in mail.wrapped C, Text, W - 60.0 {
+				if Ty > Foot {
+					break
+				}
+				if Ty > Y - 24.0 {
+					C.set_color Line.starts_with(">") ? SUBTEXT.copy : TEXT.copy
+					C.write L, Ty, Line
+				}
+				Ty += 22.0
+			}
+		}
+		C.unclip
+	}
+
+	// ---- the mouse
+
+	int zone_under int X, int Y const {
+		int Found = -1
+		for I in Zones.length {
+			if (double)X >= Zones[I].X && (double)X < Zones[I].X + Zones[I].W && (double)Y >= Zones[I].Y && (double)Y < Zones[I].Y + Zones[I].H {
+				Found = (int)I
+			}
+		}
+		return Found
+	}
+
+	void moved {
+		int Now = zone_under C.mouse_x, C.mouse_y
+		if Now != Lit {
+			Lit = Now
+			C.redraw
+		}
+	}
+
+	void clicked {
+		int I = zone_under C.mouse_x, C.mouse_y
+		if I < 0 {
+			return
+		}
+		zone Z = Zones[I].copy
+		if Z.Kind == WRITE {
+			write_new
+		} else if Z.Kind == CHECK {
+			check_all
+		} else if Z.Kind == ACCOUNTS || Z.Kind == ADD_ACCOUNT {
+			open_accounts
+		} else if Z.Kind == FOLDER {
+			if Z.Index < 0 {
+				show_folder -1, ""
+			} else if Z.Index < Folders.length {
+				folder F = Folders[Z.Index].copy
+				show_folder F.Acc, F.Name
+			}
+		} else if Z.Kind == MESSAGE {
+			Cursor = Z.Index
+			open_message Shown[Z.Index]
+		} else if Z.Kind == BACK {
+			Open = -1
+		} else if Z.Kind == ACTION {
+			act Z.Does
+		} else if Z.Kind == ATTACHMENT {
+			save_attachment Z.Index
+		}
+		C.redraw
+	}
+
+	void act const str &Does {
+		if Does == "reply" || Does == "all" || Does == "forward" {
+			respond Does
+		} else if Does == "archive" || Does == "bin" {
+			put_away Does
+		}
+	}
+
+	void save_attachment int Which {
+		if Open < 0 || Open >= Listed.length || !Opened.is_lookup {
+			return
+		}
+		str Name = Opened["attachments"][Which]["name"].str_or("attachment").replace "/", "_"
+		str Folder = directories.home + "/Downloads"
+		directories.make Folder
+		str Path = Folder + "/" + Name
+		mail M = Listed[Open].copy
+		job_for M.Acc, "attachment", M.Folder, M.Uid, Path, Which
+		Note = "Saving " + Name + "…"
+	}
+
+	void wheeled {
+		double Step = C.wheel_steps * 60.0
+		if (double)C.mouse_x >= read_x && (wide || reading_alone) {
+			BodyScroll -= Step
+			if BodyScroll < 0.0 {
+				BodyScroll = 0.0
+			}
+		} else if (double)C.mouse_x >= list_x {
+			ListScroll -= Step
+			double Most = (double)(Shown.length * ROW) - body_h + 12.0
+			if ListScroll > Most {
+				ListScroll = Most
+			}
+			if ListScroll < 0.0 {
+				ListScroll = 0.0
+			}
+		}
+		C.redraw
+	}
+
+	// ---- the keys
+
+	void typed {
+		str K = key
+		if K == "ctrl+n" {
+			write_new
+		} else if K == "ctrl+r" {
+			respond "reply"
+		} else if K == "ctrl+R" || K == "ctrl+shift+r" {
+			respond "all"
+		} else if K == "ctrl+l" {
+			respond "forward"
+		} else if K == "f5" {
+			check_all
+		} else if K == "delete" {
+			put_away "bin"
+		} else if K == "down" {
+			move_cursor 1
+		} else if K == "up" {
+			move_cursor -1
+		} else if K == "page_down" {
+			BodyScroll += body_h * 0.8
+		} else if K == "page_up" {
+			BodyScroll = BodyScroll > body_h * 0.8 ? BodyScroll - body_h * 0.8 : 0.0
+		} else if K == "enter" {
+			if Cursor >= 0 && Cursor < Shown.length {
+				open_message Shown[Cursor]
+			}
+		} else if K == "escape" {
+			if Typed.length > 0 {
+				Typed = ""
+				filter
+			} else if !wide {
+				Open = -1
+			}
+		} else if K == "backspace" {
+			if Typed.length > 0 {
+				long Cut = Typed.length - 1
+				while Cut > 0 && look.inside_a_letter(Typed, Cut) {
+					Cut--
+				}
+				Typed = Cut > 0 ? Typed[0 to Cut - 1] : ""
+				filter
+			}
+		} else if K == " " || K == "space" {
+			Typed += " "
+			filter
+		} else if K.length >= 1 && !K.contains("+") && (K.length == 1 || look.inside_a_letter(K, 1)) {
+			Typed += K
+			filter
+		}
+		C.redraw
+	}
+
+	void move_cursor int By {
+		if Shown.length == 0 {
+			return
+		}
+		Cursor += By
+		if Cursor < 0 {
+			Cursor = 0
+		}
+		if Cursor >= Shown.length {
+			Cursor = (int)Shown.length - 1
+		}
+		// (kept in sight)
+		double Top = (double)(Cursor * ROW)
+		if Top < ListScroll {
+			ListScroll = Top
+		} else if Top + (double)ROW > ListScroll + body_h - 12.0 {
+			ListScroll = Top + (double)ROW - body_h + 12.0
+		}
+		if wide {
+			open_message Shown[Cursor]
+		}
+	}
+}
+
+int main {
+	cabmail Window
+	Window.run
+	return 0
+}

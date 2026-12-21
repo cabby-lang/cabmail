@@ -1,0 +1,191 @@
+// postman.cby -- an account's mail fetched and sent on a thread of its own,
+// so the window never waits on a server: one job at a time, its answer as
+// JSON for the window (Out), or why it couldn't (Problem).
+//
+// Each job connects afresh: a connection the server dropped while the
+// window sat there is never used again, and one that can't connect says
+// why rather than stopping CabMail.
+
+use threads
+use emails
+use json
+use local accounts
+
+object postman : threads.worker {
+	account A
+	str Password
+	str Job            // folders, list, open, attachment, move, delete, flag, unflag, unread, send, check
+	str Folder
+	long Uid
+	long Most          // list: the newest so many
+	str To             // move: the folder; attachment: where it's saved
+	int Which          // attachment: which
+	str SentFolder     // send: where a copy's put, if the provider doesn't keep one
+	// send: the message
+	str From
+	list str Recipients
+	list str Copied
+	list str Hidden
+	str Subject
+	str Text
+	list str Attached
+	// what came of it
+	str Out
+	str Problem
+
+	void work {
+		Out = ""
+		Problem = ""
+		if Job == "send" {
+			send
+			return
+		}
+		emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
+		Box.set_port A.ImapPort
+		if A.Plain {
+			Box.set_unencrypted
+		}
+		if !Box.can_connect {
+			Problem = said Box.error
+			return
+		}
+		if Job == "check" {
+			// (sending's checked too, by logging in: nothing's sent)
+			Out = "ok"
+			return
+		}
+		if Job == "folders" {
+			json All = json.list
+			for Name in Box.folders {
+				Box.open_folder Name
+				json F = json.lookup
+				F["name"] = Name.copy
+				F["unread"] = Box.unread_count
+				All.add F
+			}
+			Out = All.text
+			return
+		}
+		Box.open_folder Folder
+		if Job == "list" {
+			json All = json.list
+			for M in Box.latest_headers Most {
+				All.add summary(M)
+			}
+			Out = All.text
+		} else if Job == "open" {
+			emails.received M = Box.message Uid
+			json J = summary M
+			J["cc"] = M.cc
+			J["text"] = M.text
+			J["html"] = M.html
+			json Files = json.list
+			for I in M.attachments {
+				json F = json.lookup
+				F["name"] = M.attachment_name I
+				F["type"] = M.attachment_type I
+				F["size"] = M.attachment_size I
+				Files.add F
+			}
+			J["attachments"] = Files
+			Out = J.text
+			if !M.read {
+				Box.mark_read Uid
+			}
+		} else if Job == "attachment" {
+			emails.received M = Box.message Uid
+			if Which < 0 || Which >= M.attachments || !M.save_attachment(Which, To) {
+				Problem = "It couldn't be saved there."
+			}
+		} else if Job == "move" {
+			if !Box.move(Uid, To) {
+				Problem = "The server wouldn't move it."
+			}
+		} else if Job == "delete" {
+			if !Box.delete(Uid) {
+				Problem = "The server wouldn't delete it."
+			}
+		} else if Job == "flag" {
+			Box.flag Uid
+		} else if Job == "unflag" {
+			Box.unflag Uid
+		} else if Job == "unread" {
+			Box.mark_unread Uid
+		}
+	}
+
+	// a message as a list shows it
+	json summary const emails.received &M const {
+		json J = json.lookup
+		J["uid"] = M.number
+		J["from"] = M.from
+		J["name"] = M.from_name.length > 0 ? M.from_name : M.from_address
+		J["address"] = M.from_address
+		J["to"] = M.sent_to
+		J["subject"] = M.subject
+		J["date"] = M.date
+		J["seen"] = M.read
+		J["flagged"] = M.flagged
+		J["size"] = M.size
+		J["reply_to"] = M.header "Reply-To"
+		J["id"] = M.header "Message-ID"
+		return J
+	}
+
+	void send {
+		emails.message M
+		M.set_from From
+		for R in Recipients {
+			M.add_to R
+		}
+		for R in Copied {
+			M.add_cc R
+		}
+		for R in Hidden {
+			M.add_bcc R
+		}
+		M.set_subject Subject
+		M.set_text Text
+		for P in Attached {
+			M.attach P
+		}
+		emails.account Smtp = emails.account_at A.SmtpHost, A.Login, Password
+		Smtp.set_port A.SmtpPort
+		if A.Plain {
+			Smtp.set_unencrypted
+		}
+		if !Smtp.send(M) {
+			Problem = said Smtp.error
+			return
+		}
+		Out = "sent"
+		// (a copy in Sent, where the provider doesn't put one there itself)
+		if SentFolder.length > 0 && !accounts.keeps_sent(A) {
+			emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
+			Box.set_port A.ImapPort
+			if A.Plain {
+				Box.set_unencrypted
+			}
+			if Box.can_connect {
+				Box.save M, SentFolder
+			}
+		}
+	}
+
+	// what a server's error means, in words
+	str said const str &Error {
+		if Error.contains("Login denied") || Error.contains("AUTHENTICATIONFAILED") || Error.contains("authentication") {
+			return "The server turned the login down: check the password (some providers want an app password)."
+		}
+		if Error.contains "resolve" {
+			return "There's no server by that name, or no network."
+		}
+		if Error.contains "connect" {
+			return "The server couldn't be reached: check its name and port, and the network."
+		}
+		if Error.length == 0 {
+			return "The server didn't answer."
+		}
+		return Error.copy
+	}
+}

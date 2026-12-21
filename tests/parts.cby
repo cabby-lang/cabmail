@@ -1,0 +1,131 @@
+// CabMail's parts, tested: dates and folders read, servers guessed, and an
+// account's postman against the stand-in servers (tests/imap.cby and
+// smtp.cby, their ports in CABMAIL_IMAP_PORT and CABMAIL_SMTP_PORT): its
+// folders, a folder's list, a message opened and read, one sent (and put in
+// Sent), one archived, an attachment saved, and a login turned down.
+use shell
+use json
+use files
+use local ../src/accounts
+use local ../src/mail
+use local ../src/postman
+
+int Failed = 0
+
+void check bool Ok, const str &What {
+	if Ok {
+		println "ok  ", What
+	} else {
+		println "FAIL", What
+		Failed++
+	}
+}
+
+// a job done, waited for
+void run postman &P, const str &Job, const str &Folder, long Uid {
+	P.Job = Job.copy
+	P.Folder = Folder.copy
+	P.Uid = Uid
+	P.Most = 50
+	P.start
+	P.wait
+}
+
+int main {
+	// ---- the parts
+	check mail.seconds_of("Mon, 21 Dec 2026 09:42:00 +1100") == 1797806520, "a date, with its zone"
+	check mail.seconds_of("20 Dec 2026 22:42:00 +0000") == 1797806520, "a date, with no day's name"
+	check mail.seconds_of("whenever") == 0, "no date"
+	check mail.kind_of("INBOX") == "inbox" && mail.kind_of("[Gmail]/Sent Mail") == "sent" && mail.kind_of("Deleted Items") == "bin" && mail.kind_of("Lessons") == "", "folders' kinds"
+	check mail.text_of_html("<style>p{}</style><p>Hi &amp; bye</p>") == "Hi & bye", "HTML as text"
+	check mail.initials("Ana Rossi") == "AR" && mail.initials("bo@example.com") == "B", "initials"
+	check mail.addresses("Ana <ana@x.org>, bo@y.org, nobody").length == 2, "addresses"
+	account G = accounts.guess "someone@gmail.com"
+	check G.ImapHost == "imap.gmail.com" && G.SmtpPort == 465 && accounts.keeps_sent(G), "Gmail's servers"
+	account O = accounts.guess "tom@example.org"
+	check O.ImapHost == "imap.example.org" && O.SmtpHost == "smtp.example.org" && O.Name == "Example", "the usual servers"
+
+	// ---- the postman, against the stand-ins
+	postman P
+	P.A.Name = "Lessons"
+	P.A.Address = "tom@example.com"
+	P.A.Login = "tom@example.com"
+	P.A.ImapHost = "127.0.0.1"
+	P.A.ImapPort = shell.get("CABMAIL_IMAP_PORT").to_long
+	P.A.SmtpHost = "127.0.0.1"
+	P.A.SmtpPort = shell.get("CABMAIL_SMTP_PORT").to_long
+	P.A.Plain = true
+	P.Password = "secret"
+
+	run P, "folders", "", 0
+	json Folders = json.read P.Out
+	check P.Problem == "" && Folders.length >= 5, "its folders: " + Folders.length.text
+	long Unread = 0
+	for I in Folders.length {
+		if Folders[I]["name"].str_or("") == "INBOX" {
+			Unread = Folders[I]["unread"].long_or 0
+		}
+	}
+	check Unread == 4, "unread in INBOX: " + Unread.text
+
+	run P, "list", "INBOX", 0
+	json List = json.read P.Out
+	check List.length == 5, "INBOX listed: " + List.length.text
+	long Mia = 0
+	long Oliver = 0
+	long Scales = 0
+	for I in List.length {
+		mail M = mail.from_json List[I], 0, "INBOX"
+		if M.Name == "Mia Thornton" {
+			Mia = M.Uid
+			check !M.Seen && M.Subject == "Can we move Thursday's lesson?" && M.When > 0, "Mia's: unread, its subject and date"
+		} else if M.Name == "Oliver Reed" {
+			Oliver = M.Uid
+		} else if M.Subject == "The scales" {
+			Scales = M.Uid
+		}
+	}
+
+	run P, "open", "INBOX", Mia
+	json Opened = json.read P.Out
+	check Opened["text"].str_or("").contains("school concert"), "Mia's opened: its text"
+	run P, "folders", "", 0
+	json Again = json.read P.Out
+	for I in Again.length {
+		if Again[I]["name"].str_or("") == "INBOX" {
+			check Again[I]["unread"].long_or(0) == 3, "read once it's opened"
+		}
+	}
+
+	run P, "open", "INBOX", Scales
+	json WithFile = json.read P.Out
+	check WithFile["attachments"].length == 1 && WithFile["attachments"][0]["name"].str_or("") == "scales.txt", "an attachment, listed"
+	P.To = "got-scales.txt"
+	P.Which = 0
+	run P, "attachment", "INBOX", Scales
+	check P.Problem == "" && files.exists("got-scales.txt") && files.read("got-scales.txt").contains("C major"), "an attachment, saved"
+
+	P.To = "Archive"
+	run P, "move", "INBOX", Oliver
+	run P, "list", "Archive", 0
+	check json.read(P.Out).length == 1, "Oliver's archived"
+
+	P.Job = "send"
+	P.From = "Lessons <tom@example.com>"
+	P.Recipients = {"Mia Thornton <mia@example.com>"}
+	P.Subject = "Re: Can we move Thursday's lesson?"
+	P.Text = "5:30 is fine."
+	P.SentFolder = "Sent"
+	P.start
+	P.wait
+	check P.Out == "sent" && P.Problem == "", "sent: " + P.Problem
+	check files.exists("received.eml") && files.read("received.eml").contains("5:30 is fine."), "the server got it"
+	run P, "list", "Sent", 0
+	check json.read(P.Out).length == 1, "a copy in Sent"
+
+	P.Password = "wrong"
+	run P, "folders", "", 0
+	check P.Problem.contains("turned the login down"), "a wrong password: " + P.Problem
+
+	return Failed == 0 ? 0 : 1
+}
