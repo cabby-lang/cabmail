@@ -1,0 +1,231 @@
+// sync.cby -- CabMail's accounts, the same on each of your computers,
+// through Cabweb's sync server (cabweb-sync): the one sync for the suite.
+// Where Cabweb syncs, CabMail does too, with its server, account and sync
+// key (Cabweb's settings and the keyring's), so there's nothing more to
+// set up.
+//
+// What syncs is how CabMail's set up: the accounts, their passwords and
+// signatures. The mail stays with each provider. It's locked with the
+// sync key before it leaves the computer (AES-256-GCM), so the server
+// keeps only what it can't read. An account changed most recently wins;
+// one removed is remembered as removed (removed.json), so another
+// computer doesn't bring it back.
+
+use threads
+use networks
+use secrets
+use settings
+use json
+use files
+use local accounts
+
+// an account removed, and when
+struct removed {
+	str Address
+	long Changed
+}
+
+str sync.removed_file {
+	return accounts.folder + "/removed.json"
+}
+
+list removed sync.load_removed {
+	list removed All
+	str F = sync.removed_file
+	if !files.exists(F) {
+		return All
+	}
+	str Text = files.read F
+	if !json.can_read(Text) {
+		return All
+	}
+	json J = json.read Text
+	for I in J.length {
+		All.add removed{.Address = J[I]["address"].str_or(""), .Changed = J[I]["changed"].long_or(0)}
+	}
+	return All
+}
+
+void sync.save_removed const list removed &All {
+	json J = json.list
+	for R in All {
+		json One = json.lookup
+		One["address"] = R.Address.copy
+		One["changed"] = R.Changed
+		J.add One
+	}
+	files.write sync.removed_file, J.text
+}
+
+// Cabweb's sync: its server's address ("" if it doesn't sync here)
+str sync.server {
+	return settings.get "cabweb", "sync_server", ""
+}
+
+object syncer : threads.worker {
+	str Server
+	str Token
+	str Key
+	list account Mine
+	list str Passwords      // Mine's, in its order
+	list removed Gone
+	// what came of it: everything merged, if it changed what's here
+	list account Merged
+	list str MergedPasswords
+	list removed MergedGone
+	bool Changed
+	str Problem
+
+	// read before it's started, on the main thread: the token and key from
+	// the keyring ("" if Cabweb doesn't sync here)
+	bool load {
+		Server = sync.server
+		if Server.length == 0 || !secrets.can_use_keyring {
+			return false
+		}
+		Token = secrets.from_keyring "cabweb", "sync token"
+		Key = secrets.from_keyring "cabweb", "sync key"
+		return Token.length > 0 && Key.length > 0
+	}
+
+	networks.request ask const str &Path {
+		networks.request R = networks.request_to Server + Path
+		R.set_header "Authorization", "Bearer " + Token
+		R.set_timeout 15
+		return R
+	}
+
+	// what's here, as the server keeps it (before it's locked)
+	str mine_text const list account &All, const list str &Words, const list removed &Gone const {
+		json J = json.lookup
+		json Accounts = json.list
+		for I in All.length {
+			json A = accounts.to_json All[I]
+			A["password"] = Words[I].copy
+			Accounts.add A
+		}
+		J["accounts"] = Accounts
+		json Removed = json.list
+		for R in Gone {
+			json One = json.lookup
+			One["address"] = R.Address.copy
+			One["changed"] = R.Changed
+			Removed.add One
+		}
+		J["removed"] = Removed
+		return J.text
+	}
+
+	// theirs merged into Merged: the account changed last wins
+	void merge const json &Theirs {
+		for I in Theirs["removed"].length {
+			str Address = Theirs["removed"][I]["address"].str_or ""
+			long When = Theirs["removed"][I]["changed"].long_or 0
+			bool Known = false
+			for G in MergedGone.length {
+				if MergedGone[G].Address == Address {
+					Known = true
+					if When > MergedGone[G].Changed {
+						MergedGone[G].Changed = When
+					}
+				}
+			}
+			if !Known && Address.length > 0 {
+				MergedGone.add removed{.Address = Address.copy, .Changed = When}
+			}
+		}
+		for I in Theirs["accounts"].length {
+			account A = accounts.from_json Theirs["accounts"][I]
+			str Word = Theirs["accounts"][I]["password"].str_or ""
+			bool Known = false
+			for M in Merged.length {
+				if Merged[M].Address == A.Address {
+					Known = true
+					if A.Changed > Merged[M].Changed {
+						Merged[M] = A.copy
+						MergedPasswords[M] = Word.copy
+					}
+				}
+			}
+			if !Known && A.Address.length > 0 {
+				Merged.add A.copy
+				MergedPasswords.add Word.copy
+			}
+		}
+		// (one removed after it last changed is gone)
+		long M = 0
+		while M < Merged.length {
+			bool Gone = false
+			for G in MergedGone {
+				if G.Address == Merged[M].Address && G.Changed > Merged[M].Changed {
+					Gone = true
+				}
+			}
+			if Gone {
+				Merged.remove_at M
+				MergedPasswords.remove_at M
+			} else {
+				M++
+			}
+		}
+	}
+
+	void work {
+		Problem = ""
+		Changed = false
+		Merged = Mine.copy
+		MergedPasswords = Passwords.copy
+		MergedGone = Gone.copy
+		str Before = mine_text Mine, Passwords, Gone
+		networks.request Get = ask "/v1/c/cabmail"
+		int Status = Get.send
+		long Version = 0
+		str Theirs
+		if Status == 200 {
+			json Kept = Get.answer_json
+			Version = Kept["version"].long_or 0
+			Theirs = Kept["data"].str_or ""
+		} else if Status != 404 {
+			// (404: nothing kept yet, or a server from before CabMail, which
+			// says so when it's sent something)
+			Problem = Status == 0 ? "CabMail couldn't reach " + Server : "The sync server said " + Status.text
+			return
+		}
+		for Try in 4 {
+			if Theirs.length > 0 {
+				if !secrets.can_unlock_with_key(Theirs, Key) {
+					Problem = "The server's copy is locked with another sync key: join Cabweb's sync again"
+					return
+				}
+				merge json.read(secrets.unlock_with_key(Theirs, Key))
+			}
+			str Now = mine_text Merged, MergedPasswords, MergedGone
+			Changed = Now != Before
+			str TheirText = Theirs.length > 0 ? secrets.unlock_with_key(Theirs, Key) : ""
+			if Now == TheirText {
+				return
+			}
+			json Put = json.lookup
+			Put["version"] = Version
+			Put["data"] = secrets.lock_with_key Now, Key
+			networks.request Send = ask "/v1/c/cabmail"
+			Send.set_method "PUT"
+			Send.set_json Put
+			int Said = Send.send
+			if Said == 200 {
+				return
+			} else if Said == 409 {
+				json Newer = Send.answer_json
+				Version = Newer["version"].long_or 0
+				Theirs = Newer["data"].str_or ""
+			} else if Said == 404 {
+				Problem = "The sync server is from before CabMail: update Cabweb there"
+				return
+			} else {
+				Problem = Said == 0 ? "CabMail couldn't reach " + Server : "The sync server said " + Said.text
+				return
+			}
+		}
+		Problem = "Other computers kept syncing at the same moment: it'll be tried again"
+	}
+}

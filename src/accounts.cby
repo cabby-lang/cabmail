@@ -1,0 +1,218 @@
+// accounts.cby -- CabMail's email accounts: who each is, and where its
+// mail is kept and sent from. The mail itself stays with the provider
+// (IMAP), so every computer sees the same folders, the sent ones too.
+//
+// They're kept in ~/.config/cabmail/accounts.json; each one's password in
+// the desktop's keyring ("cabmail", "password ADDRESS"), never in the file.
+
+use json
+use files
+use directories
+use secrets
+use shell
+
+// one account
+struct account {
+	str Name           // what it's called in the folders' card: "Personal"
+	str Address        // "thomas@example.org"
+	str Login          // what the servers are logged in to with (the address, usually)
+	str ImapHost
+	long ImapPort      // 993: TLS from the start; 143: STARTTLS
+	str SmtpHost
+	long SmtpPort      // 465: TLS from the start; 587: STARTTLS
+	bool Plain         // no TLS at all: only for a server on this computer (a test's)
+	str Signature      // put under what's written from it
+	long Changed       // when it last changed (ms since 1970): syncing keeps the newer
+}
+
+// the folder they're kept in ($CABMAIL_CONFIG, for the tests)
+str accounts.folder {
+	if shell.has "CABMAIL_CONFIG" {
+		return shell.get "CABMAIL_CONFIG"
+	}
+	str Config = shell.has("XDG_CONFIG_HOME") ? shell.get("XDG_CONFIG_HOME") : directories.home + "/.config"
+	return Config + "/cabmail"
+}
+
+str accounts.file {
+	return accounts.folder + "/accounts.json"
+}
+
+json accounts.to_json const account &A {
+	json J = json.lookup
+	J["name"] = A.Name.copy
+	J["address"] = A.Address.copy
+	J["login"] = A.Login.copy
+	J["imap"] = A.ImapHost.copy
+	J["imap_port"] = A.ImapPort
+	J["smtp"] = A.SmtpHost.copy
+	J["smtp_port"] = A.SmtpPort
+	J["plain"] = A.Plain
+	J["signature"] = A.Signature.copy
+	J["changed"] = A.Changed
+	return J
+}
+
+account accounts.from_json const json &J {
+	account A
+	A.Name = J["name"].str_or ""
+	A.Address = J["address"].str_or ""
+	A.Login = J["login"].str_or A.Address
+	A.ImapHost = J["imap"].str_or ""
+	A.ImapPort = J["imap_port"].long_or 993
+	A.SmtpHost = J["smtp"].str_or ""
+	A.SmtpPort = J["smtp_port"].long_or 465
+	A.Plain = J["plain"].bool_or false
+	A.Signature = J["signature"].str_or ""
+	A.Changed = J["changed"].long_or 0
+	return A
+}
+
+list account accounts.load {
+	list account All
+	str F = accounts.file
+	if !files.exists(F) {
+		return All
+	}
+	str Text = files.read F
+	if !json.can_read(Text) {
+		return All
+	}
+	json J = json.read Text
+	if !J.is_list {
+		return All
+	}
+	for I in J.length {
+		account A = accounts.from_json J[I]
+		if A.Address != "" {
+			All.add A
+		}
+	}
+	return All
+}
+
+void accounts.save const list account &All {
+	directories.make accounts.folder
+	json J = json.list
+	for A in All {
+		J.add accounts.to_json(A)
+	}
+	files.write accounts.file, J.text
+}
+
+// ---- passwords: the keyring's ($CABMAIL_PASSWORD for every account in the
+// tests, where there's no keyring)
+
+str accounts.password const str &Address {
+	if shell.has "CABMAIL_PASSWORD" {
+		return shell.get "CABMAIL_PASSWORD"
+	}
+	if !secrets.can_use_keyring {
+		return ""
+	}
+	return secrets.from_keyring "cabmail", "password " + Address
+}
+
+// "" if it's kept, else why not
+str accounts.keep_password const str &Address, const str &Password {
+	if shell.has "CABMAIL_PASSWORD" {
+		return ""
+	}
+	if !secrets.can_use_keyring {
+		return "There's no keyring to keep the password in: " + secrets.keyring_problem
+	}
+	if !secrets.keep_in_keyring("cabmail", "password " + Address, Password) {
+		return "The keyring wouldn't keep the password: " + secrets.keyring_problem
+	}
+	return ""
+}
+
+void accounts.forget_password const str &Address {
+	if secrets.can_use_keyring {
+		secrets.remove_from_keyring "cabmail", "password " + Address
+	}
+}
+
+// ---- the servers, found from the address: the big providers' own, else
+// the usual names (imap. and smtp. before the domain)
+
+str accounts.domain const str &Address {
+	long At = Address.find "@"
+	if At < 0 {
+		return ""
+	}
+	return Address[At + 1 to].trim.lower
+}
+
+account accounts.guess const str &Address {
+	account A
+	A.Address = Address.trim
+	A.Login = A.Address.copy
+	str D = accounts.domain A.Address
+	A.Name = D.copy
+	long Dot = D.find "."
+	if Dot > 0 {
+		// ("example.org": "Example")
+		A.Name = D[0 to 0].upper + D[1 to Dot - 1]
+	}
+	A.ImapPort = 993
+	A.SmtpPort = 465
+	if D == "gmail.com" || D == "googlemail.com" {
+		A.ImapHost = "imap.gmail.com"
+		A.SmtpHost = "smtp.gmail.com"
+	} else if D == "outlook.com" || D == "hotmail.com" || D == "live.com" || D == "msn.com" {
+		A.ImapHost = "outlook.office365.com"
+		A.SmtpHost = "smtp.office365.com"
+		A.SmtpPort = 587
+	} else if D == "icloud.com" || D == "me.com" || D == "mac.com" {
+		A.ImapHost = "imap.mail.me.com"
+		A.SmtpHost = "smtp.mail.me.com"
+		A.SmtpPort = 587
+		// (iCloud's login is the name before the @)
+		A.Login = A.Address[0 to A.Address.find("@") - 1]
+	} else if D == "yahoo.com" || D == "ymail.com" {
+		A.ImapHost = "imap.mail.yahoo.com"
+		A.SmtpHost = "smtp.mail.yahoo.com"
+	} else if D == "fastmail.com" || D == "fastmail.fm" {
+		A.ImapHost = "imap.fastmail.com"
+		A.SmtpHost = "smtp.fastmail.com"
+	} else if D == "gmx.com" || D == "gmx.net" {
+		A.ImapHost = "imap.gmx.com"
+		A.SmtpHost = "mail.gmx.com"
+	} else if D == "zoho.com" {
+		A.ImapHost = "imap.zoho.com"
+		A.SmtpHost = "smtp.zoho.com"
+	} else if D == "proton.me" || D == "protonmail.com" {
+		// (Proton Mail Bridge, on this computer)
+		A.ImapHost = "127.0.0.1"
+		A.ImapPort = 1143
+		A.SmtpHost = "127.0.0.1"
+		A.SmtpPort = 1025
+	} else {
+		A.ImapHost = "imap." + D
+		A.SmtpHost = "smtp." + D
+	}
+	return A
+}
+
+// whether a provider keeps a copy of what's sent in Sent itself (Gmail and
+// Outlook do; the rest are given one, as every mail program gives them)
+bool accounts.keeps_sent const account &A {
+	return A.SmtpHost == "smtp.gmail.com" || A.SmtpHost == "smtp.office365.com"
+}
+
+// what an app password is, for those that want one
+str accounts.password_hint const account &A {
+	if A.ImapHost == "imap.gmail.com" {
+		return "Gmail needs an app password: Google Account, Security, App passwords."
+	} else if A.ImapHost == "imap.mail.me.com" {
+		return "iCloud needs an app-specific password, made at account.apple.com."
+	} else if A.ImapHost == "imap.fastmail.com" {
+		return "Fastmail needs an app password: Settings, Privacy & Security."
+	} else if A.ImapHost == "imap.mail.yahoo.com" {
+		return "Yahoo needs an app password: Account security, Generate app password."
+	} else if A.ImapHost == "outlook.office365.com" {
+		return "Outlook.com only signs in through Microsoft's page, which CabMail can't do yet."
+	}
+	return ""
+}

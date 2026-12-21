@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CabMail
+GenericName=Email
+Comment=Your email, as cards
+Exec=cabmail
+Icon=internet-mail
+Terminal=false
+Categories=Network;Email;
+StartupWMClass=cabmail
