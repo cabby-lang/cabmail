@@ -64,6 +64,23 @@ It needs Cabby 1.105.0 or newer. For Cabpatch to show it as cards with no
 title bar of its own, the Cabby style's config has
 `cabpatch.rule "cabmail", "borderless headerless"`.
 
+### On an Android phone
+
+```
+make apk        # cabmail.apk
+```
+
+This needs Cabby 1.110.0 or newer, with Cabby's runtime built for Android
+(`make android` in the cabby folder). Cabby's `android/README.md` says what
+that needs, and how to put an app on a phone.
+
+CI builds the app on every pull request and runs it in Android's emulator.
+It keeps the app as `cabmail-android`, under the run's Artifacts, so it can
+be downloaded straight onto a phone and opened there.
+
+On the phone, CabMail keeps its accounts and the passwords for them in the
+app's own folder, where no other app can reach them.
+
 ## Not yet
 
 * Signing in with Microsoft's or Google's own page (OAuth): Outlook.com
