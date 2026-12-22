@@ -55,6 +55,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y clang libffi-dev pkg-config python3-pil
           git clone --depth 1 --branch "${GITHUB_HEAD_REF:-$CABBY_REF}" https://github.com/cabby-lang/cabby /opt/cabby ||
             git clone --depth 1 https://github.com/cabby-lang/cabby /opt/cabby
+          # (a branch of the same name from before Cabby could build for
+          # Android, as an old one left behind: its main instead)
+          if [ ! -f /opt/cabby/tools/build-android.sh ]; then
+            rm -rf /opt/cabby && git clone --depth 1 https://github.com/cabby-lang/cabby /opt/cabby
+          fi
           make -C /opt/cabby -j"$(nproc)" cabby
           make -C /opt/cabby android
           echo /opt/cabby >> "$GITHUB_PATH"
