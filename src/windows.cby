@@ -10,6 +10,11 @@ use local look
 
 // ---- writing a message
 
+// a draft's key (mail.new_draft_key's, without needing mail.cby here)
+str mail_draft_key {
+	return "<cabmail-draft-" + gui.now_ms.text + "@cabmail>"
+}
+
 object writer : gui.window {
 	gui.choice From
 	gui.entry To
@@ -21,7 +26,14 @@ object writer : gui.window {
 	gui.label Note
 	gui.button SendButton
 	list str Attached
-	str Asked          // "send" or "" (the main window takes it and sends)
+	str Asked          // "send", "draft" (kept in Drafts), "discard" (the draft kept, put away), or ""
+	str DraftKey       // its Message-ID as a draft, the same each time it's kept
+	long DraftUid      // the draft it was opened from (0: none)
+	int DraftAcc = -1  // the account whose Drafts that was
+	str ReplyId        // what it answers (for In-Reply-To), and that's References
+	str ReplyRefs
+	str KeptAs         // what was written when it was kept last (kept again only if it's changed)
+	bool Kept          // kept as a draft at least once (Discard puts it away)
 	list str Froms     // each account's "Name <address>", in From's order
 	int StartFrom      // the account it's from, to begin with
 	str StartTo
@@ -39,6 +51,8 @@ object writer : gui.window {
 		SendButton.on_click send_pressed
 		gui.button Attach = Top.add_button "Attach a file"
 		Attach.on_click attach_pressed
+		gui.button Keep = Top.add_button "Keep as a draft"
+		Keep.on_click keep_pressed
 		gui.button Discard = Top.add_button "Discard"
 		Discard.on_click discard_pressed
 		Note = Top.add_label ""
@@ -75,6 +89,13 @@ object writer : gui.window {
 		StartBody = Text.copy
 		Attached.clear
 		Asked = ""
+		DraftKey = mail_draft_key
+		DraftUid = 0
+		DraftAcc = -1
+		ReplyId = ""
+		ReplyRefs = ""
+		Kept = false
+		KeptAs = ""
 		if Made {
 			fill
 		}
@@ -144,7 +165,38 @@ object writer : gui.window {
 		}
 	}
 
+	// kept in the account's Drafts, where every computer sees it
+	void keep_pressed {
+		Note.set_text "Keeping it…"
+		Asked = "draft"
+	}
+
+	// what's written, all of it (kept again only when this has changed)
+	str now_written const {
+		return From.selected.text + "\n" + To.text + "\n" + Cc.text + "\n" + Bcc.text + "\n" + Subject.text + "\n" + Body.text + "\n" + Attached.join("\n")
+	}
+
+	// whether there's anything written worth keeping, beyond what it began with
+	bool worth_keeping const {
+		return showing && now_written != KeptAs && (To.text.trim.length > 0 || Subject.text.trim.length > 0 || Body.text.trim != StartBody.trim)
+	}
+
+	// what came of keeping it
+	void kept const str &Problem, const str &What {
+		if Problem.length > 0 {
+			Note.set_text "It wasn't kept: " + Problem
+			return
+		}
+		Kept = true
+		KeptAs = What.copy
+		Note.set_text "Kept as a draft"
+	}
+
 	void discard_pressed {
+		// (a draft kept of it, or the one it was opened from: put away too)
+		if Kept || DraftUid > 0 {
+			Asked = "discard"
+		}
 		hide
 	}
 }

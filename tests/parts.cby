@@ -9,6 +9,8 @@ use files
 use local ../src/accounts
 use local ../src/mail
 use local ../src/postman
+use local ../src/watcher
+use time
 
 int Failed = 0
 
@@ -66,17 +68,17 @@ int main {
 			Unread = Folders[I]["unread"].long_or 0
 		}
 	}
-	check Unread == 4, "unread in INBOX: " + Unread.text
+	check Unread == 5, "unread in INBOX: " + Unread.text
 
 	run P, "list", "INBOX", 0
 	json List = json.read P.Out
-	check List.length == 5, "INBOX listed: " + List.length.text
+	check List.length == 6, "INBOX listed: " + List.length.text
 	long Mia = 0
 	long Oliver = 0
 	long Scales = 0
 	for I in List.length {
 		mail M = mail.from_json List[I], 0, "INBOX"
-		if M.Name == "Mia Thornton" {
+		if M.Subject == "Can we move Thursday's lesson?" {
 			Mia = M.Uid
 			check !M.Seen && M.Subject == "Can we move Thursday's lesson?" && M.When > 0, "Mia's: unread, its subject and date"
 		} else if M.Name == "Oliver Reed" {
@@ -86,6 +88,23 @@ int main {
 		}
 	}
 
+	// a conversation: Mia's two, kept together
+	list mail Mias
+	for I in List.length {
+		mail M = mail.from_json List[I], 0, "INBOX"
+		if M.Name == "Mia Thornton" {
+			Mias.add M
+		}
+	}
+	check Mias.length == 2 && mail.thread_of(Mias[0]) == mail.thread_of(Mias[1]), "a conversation's two messages, together"
+	check mail.plain_subject("Re: Fwd: RE: The Scales") == "the scales" && mail.answers("Re: x") && !mail.answers("Recording"), "a conversation's subject"
+
+	// the server's search: what's not in the list's newest too
+	P.Words = "concert"
+	run P, "search", "INBOX", 0
+	json Found = json.read P.Out
+	check P.Problem == "" && Found.length == 1 && Found[0]["subject"].str_or("") == "Can we move Thursday's lesson?", "the server searched: " + P.Problem + " " + Found.length.text
+
 	run P, "open", "INBOX", Mia
 	json Opened = json.read P.Out
 	check Opened["text"].str_or("").contains("school concert"), "Mia's opened: its text"
@@ -93,7 +112,7 @@ int main {
 	json Again = json.read P.Out
 	for I in Again.length {
 		if Again[I]["name"].str_or("") == "INBOX" {
-			check Again[I]["unread"].long_or(0) == 3, "read once it's opened"
+			check Again[I]["unread"].long_or(0) == 4, "read once it's opened"
 		}
 	}
 
@@ -122,6 +141,61 @@ int main {
 	check files.exists("received.eml") && files.read("received.eml").contains("5:30 is fine."), "the server got it"
 	run P, "list", "Sent", 0
 	check json.read(P.Out).length == 1, "a copy in Sent"
+
+	// a draft: kept, kept again (replacing it), then sent (and put away),
+	// an answer, with the headers that keep it with its conversation
+	P.Job = "draft"
+	P.Recipients = {"Mia Thornton <mia@example.com>"}
+	P.Subject = "Re: Can we move Thursday's lesson?"
+	P.Text = "Half wri"
+	P.DraftKey = "<cabmail-draft-1@cabmail>"
+	P.DraftsFolder = "Drafts"
+	P.DraftUid = 0
+	P.ReplyId = "<mia-2@example.com>"
+	P.ReplyRefs = "<mia-1@example.com> <tom-1@example.com>"
+	P.start
+	P.wait
+	check P.Out == "kept" && P.Problem == "", "a draft kept: " + P.Problem
+	P.Text = "Half written, more now"
+	P.start
+	P.wait
+	run P, "list", "Drafts", 0
+	json Drafts = json.read P.Out
+	check Drafts.length == 1 && Drafts[0]["id"].str_or("") == "<cabmail-draft-1@cabmail>", "kept again: the one before replaced (" + Drafts.length.text + ")"
+	run P, "open", "Drafts", Drafts[0]["uid"].long_or(0)
+	json Draft = json.read P.Out
+	check Draft["text"].str_or("").contains("more now") && Draft["draft"].str_or("") == "yes", "the draft, as it's opened again"
+	P.Job = "send"
+	P.Text = "5:30 it is."
+	P.start
+	P.wait
+	check P.Out == "sent" && files.read("received.eml").contains("In-Reply-To: <mia-2@example.com>") && files.read("received.eml").contains("References: <mia-1@example.com> <tom-1@example.com> <mia-2@example.com>"), "an answer: its conversation's headers"
+	run P, "list", "Drafts", 0
+	check json.read(P.Out).length == 0, "sent: its draft put away"
+	P.ReplyId = ""
+	P.ReplyRefs = ""
+	P.DraftKey = ""
+
+	// the inbox watched: nothing in a second; then a message come
+	watcher W
+	W.A = P.A.copy
+	W.Password = "secret"
+	W.Folder = "INBOX"
+	W.Seconds = 1
+	W.start
+	W.wait
+	check W.Out == "quiet" && W.Problem == "", "watched: nothing new (" + W.Problem + ")"
+	W.Seconds = 20
+	W.start
+	time.sleep time.milliseconds(400)
+	P.Job = "draft"
+	P.DraftKey = "<new-1@example.com>"
+	P.DraftsFolder = "INBOX"
+	P.Subject = "Something new"
+	P.start
+	P.wait
+	W.wait
+	check W.Out == "changed", "watched: told of new mail at once (" + W.Out + W.Problem + ")"
 
 	P.Password = "wrong"
 	run P, "folders", "", 0

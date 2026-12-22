@@ -1,0 +1,41 @@
+// watcher.cby -- an account's inbox watched, on a thread of its own: the
+// server tells of new mail as it comes (IMAP's IDLE), so CabMail shows it
+// at once, not at the next check. One wait at a time (at most 25 minutes,
+// as servers end a longer one); the window starts another as it ends.
+
+use threads
+use emails
+use local accounts
+
+object watcher : threads.worker {
+	account A
+	str Password
+	str Folder         // the inbox's name on the server
+	long Seconds = 1500
+	str Out            // "changed", or "quiet" (the time's up, or it was asked to stop)
+	str Problem        // why it couldn't ("" if it could)
+	bool NoIdle        // the server can't wait so (it's checked every few minutes instead)
+
+	void work {
+		Out = ""
+		Problem = ""
+		NoIdle = false
+		emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
+		Box.set_port A.ImapPort
+		if A.Plain {
+			Box.set_unencrypted
+		}
+		if !Box.can_connect {
+			Problem = Box.error
+			return
+		}
+		Box.open_folder Folder
+		bool Changed = Box.wait_for_change Seconds
+		if !Changed && Box.error.length > 0 {
+			Problem = Box.error
+			NoIdle = Box.error.contains "IDLE"
+			return
+		}
+		Out = Changed ? "changed" : "quiet"
+	}
+}

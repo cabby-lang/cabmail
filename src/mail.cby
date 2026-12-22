@@ -33,6 +33,10 @@ struct mail {
 	long Size
 	str ReplyTo
 	str Id            // its Message-ID
+	str InReplyTo     // the Message-ID of what it answers ("": none)
+	str Refs          // References: the conversation's, oldest first
+	str Thread        // its conversation's key (the list keeps a conversation together)
+	bool Found        // from the server's search, not the folder's newest
 }
 
 // what a folder's called in the folders' card, and its kind, from its name
@@ -102,6 +106,8 @@ mail mail.from_json const json &J, int Acc, const str &Folder {
 	M.Size = J["size"].long_or 0
 	M.ReplyTo = J["reply_to"].str_or ""
 	M.Id = J["id"].str_or ""
+	M.InReplyTo = J["in_reply_to"].str_or ""
+	M.Refs = J["references"].str_or ""
 	if M.Name.length == 0 {
 		M.Name = M.Address.copy
 	}
@@ -375,4 +381,57 @@ list str mail.addresses const str &Text {
 		}
 	}
 	return Out
+}
+
+// ---- conversations: a message's, by what it answers (References' first,
+// the conversation's beginning; else In-Reply-To), else its own Message-ID
+
+// the first <...> in a header ("" if there's none)
+str mail.first_id const str &Header {
+	long Open = Header.find "<"
+	if Open < 0 {
+		return ""
+	}
+	str After = Header[Open to]
+	long Close = After.find ">"
+	return Close > 0 ? After[0 to Close] : ""
+}
+
+str mail.thread_of const mail &M {
+	str Root = mail.first_id M.Refs
+	if Root.length == 0 {
+		Root = mail.first_id M.InReplyTo
+	}
+	if Root.length == 0 {
+		Root = M.Id.copy
+	}
+	if Root.length == 0 {
+		Root = "#" + M.Acc.text + ":" + M.Folder + ":" + M.Uid.text
+	}
+	return M.Acc.text + " " + Root
+}
+
+// a subject as conversations share it: "Re: Fwd: Lesson" is "lesson"
+str mail.plain_subject const str &Subject {
+	str S = Subject.trim
+	bool More = true
+	while More {
+		More = false
+		str L = S.lower
+		list str Starts = {"re:", "fwd:", "fw:", "aw:", "sv:"}
+		for P in Starts {
+			if L.starts_with P {
+				S = S[P.length to].trim
+				More = true
+				break
+			}
+		}
+	}
+	return S.lower
+}
+
+// whether a subject says it answers or passes something on
+bool mail.answers const str &Subject {
+	str L = Subject.trim.lower
+	return L.starts_with("re:") || L.starts_with("fwd:") || L.starts_with("fw:") || L.starts_with("aw:") || L.starts_with("sv:")
 }
