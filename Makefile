@@ -6,6 +6,8 @@
 #                   mail servers, and its window run by a script with no screen
 #   make install    into $(PREFIX)/bin, with a .desktop file
 #   make uninstall  takes them out again
+#   make apk        CabMail as an Android app, cabmail.apk (Cabby's
+#                   android/README.md says what that needs)
 #
 # Needs Cabby 1.105.0 or newer (emails.mailbox.latest_headers, and workers
 # that run while a gui window waits).
@@ -18,6 +20,10 @@ all: cabmail
 
 cabmail: $(SOURCES)
 	$(CABBY) -c src/cabmail.cby -o $@
+
+# (its icon: src/cabmail.png, beside it, from data/cabmail-icon.svg)
+apk: $(SOURCES)
+	$(CABBY) -c src/cabmail.cby --android --app-name CabMail --app-id org.cabby.cabmail -o cabmail.apk
 
 check:
 	$(CABBY) --check src/cabmail.cby
