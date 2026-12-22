@@ -10,6 +10,7 @@ mkdir -p shots
 adb wait-for-device
 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
 adb install -r cabmail.apk || exit 1
+sleep 15
 for try in 1 2; do
 	adb logcat -c
 	adb shell am start -W -n org.cabby.cabmail/org.cabby.app.CabbyActivity
