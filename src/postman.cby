@@ -14,7 +14,7 @@ use local accounts
 object postman : threads.worker {
 	account A
 	str Password
-	str Job            // folders, list, open, attachment, move, delete, flag, unflag, unread, send, check
+	str Job            // folders, list, search, open, attachment, move, delete, flag, unflag, unread, send, draft, check
 	str Folder
 	long Uid
 	long Most          // list: the newest so many
@@ -29,6 +29,15 @@ object postman : threads.worker {
 	str Subject
 	str Text
 	list str Attached
+	str ReplyId        // send: the Message-ID of what it answers ("": none), and its References
+	str ReplyRefs
+	// a draft (draft, and send): its key (its Message-ID, the same each time
+	// it's kept), and the one it was opened from (its folder, its number;
+	// 0: none), each put away when it's kept again or sent
+	str DraftKey
+	str DraftsFolder
+	long DraftUid
+	str Words          // search: what's searched for
 	// what came of it
 	str Out
 	str Problem
@@ -40,13 +49,18 @@ object postman : threads.worker {
 			send
 			return
 		}
-		emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
-		Box.set_port A.ImapPort
-		if A.Plain {
-			Box.set_unencrypted
+		if Job == "draft" {
+			keep_draft
+			return
 		}
+		emails.mailbox Box = mailbox
 		if !Box.can_connect {
 			Problem = said Box.error
+			return
+		}
+		if Job == "drop_draft" {
+			drop_draft Box
+			Out = "dropped"
 			return
 		}
 		if Job == "check" {
@@ -73,10 +87,19 @@ object postman : threads.worker {
 				All.add summary(M)
 			}
 			Out = All.text
+		} else if Job == "search" {
+			// (the server's own search: the whole folder, not only what's listed)
+			json All = json.list
+			for M in Box.search_headers Words, Most {
+				All.add summary(M)
+			}
+			Out = All.text
 		} else if Job == "open" {
 			emails.received M = Box.message Uid
 			json J = summary M
 			J["cc"] = M.cc
+			J["references"] = M.header "References"
+			J["draft"] = M.header "X-CabMail-Draft"
 			J["text"] = M.text
 			J["html"] = M.html
 			json Files = json.list
@@ -129,11 +152,14 @@ object postman : threads.worker {
 		J["size"] = M.size
 		J["reply_to"] = M.header "Reply-To"
 		J["id"] = M.header "Message-ID"
+		// (what it answers: for keeping a conversation together)
+		J["in_reply_to"] = M.header "In-Reply-To"
+		J["references"] = M.header "References"
 		return J
 	}
 
-	void send {
-		emails.message M
+	// what's written, as a message (sent, or kept as a draft)
+	void written emails.message &M {
 		M.set_from From
 		for R in Recipients {
 			M.add_to R
@@ -149,6 +175,63 @@ object postman : threads.worker {
 		for P in Attached {
 			M.attach P
 		}
+		// (an answer: kept with its conversation, here and in the other's mail)
+		if ReplyId.length > 0 {
+			M.set_header "In-Reply-To", ReplyId
+			M.set_header "References", (ReplyRefs.length > 0 ? ReplyRefs + " " : "") + ReplyId
+		}
+	}
+
+	emails.mailbox mailbox {
+		emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
+		Box.set_port A.ImapPort
+		if A.Plain {
+			Box.set_unencrypted
+		}
+		return Box
+	}
+
+	// the draft kept before (by its key, or the one it was opened from) put away
+	void drop_draft emails.mailbox &Box {
+		if DraftsFolder.length == 0 || (DraftKey.length == 0 && DraftUid <= 0) {
+			return
+		}
+		Box.open_folder DraftsFolder
+		list long Old
+		if DraftKey.length > 0 {
+			Old = Box.with_header "Message-ID", DraftKey
+		}
+		if DraftUid > 0 && !Old.contains(DraftUid) {
+			Old.add DraftUid
+		}
+		for U in Old {
+			Box.delete U
+		}
+	}
+
+	// what's written kept in the account's Drafts (where every computer, and
+	// Gmail's web page, sees it), the one kept before put away
+	void keep_draft {
+		emails.mailbox Box = mailbox
+		if !Box.can_connect {
+			Problem = said Box.error
+			return
+		}
+		drop_draft Box
+		emails.message M
+		written M
+		M.set_header "Message-ID", DraftKey
+		M.set_header "X-CabMail-Draft", "yes"
+		if !Box.save(M, DraftsFolder) {
+			Problem = "The server wouldn't keep it."
+			return
+		}
+		Out = "kept"
+	}
+
+	void send {
+		emails.message M
+		written M
 		emails.account Smtp = emails.account_at A.SmtpHost, A.Login, Password
 		Smtp.set_port A.SmtpPort
 		if A.Plain {
@@ -159,15 +242,19 @@ object postman : threads.worker {
 			return
 		}
 		Out = "sent"
-		// (a copy in Sent, where the provider doesn't put one there itself)
-		if SentFolder.length > 0 && !accounts.keeps_sent(A) {
-			emails.mailbox Box = emails.mailbox_at A.ImapHost, A.Login, Password
-			Box.set_port A.ImapPort
-			if A.Plain {
-				Box.set_unencrypted
-			}
+		// (a copy in Sent, where the provider doesn't put one there itself;
+		// and the draft it was, put away)
+		bool Copy = SentFolder.length > 0 && !accounts.keeps_sent(A)
+		bool Draft = DraftsFolder.length > 0 && (DraftKey.length > 0 || DraftUid > 0)
+		if Copy || Draft {
+			emails.mailbox Box = mailbox
 			if Box.can_connect {
-				Box.save M, SentFolder
+				if Copy {
+					Box.save M, SentFolder
+				}
+				if Draft {
+					drop_draft Box
+				}
 			}
 		}
 	}

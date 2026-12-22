@@ -10,7 +10,18 @@
 // wanted, each account's on a thread of its own, so the window never
 // waits on a server.
 //
-// Typing searches the messages listed (who from, the subject). Up and
+// A conversation's messages are kept together in the list, its newest
+// shown with how many there are; the others are along the top of the one
+// read. New mail comes at once (the server tells of it: IMAP's IDLE), each
+// account's inbox watched on a thread of its own.
+//
+// What's written can be kept as a draft (and is, every minute), in the
+// account's Drafts, where every computer sees it; one opened from Drafts
+// is written on again. Sent, its draft's put away.
+//
+// Typing searches the messages listed (who from, the subject), then, after
+// a moment, the whole folder on the server (Gmail's own search, for
+// Gmail). Up and
 // Down move through them; Enter opens one. Ctrl+N writes a new one,
 // Ctrl+R replies, Ctrl+Shift+R replies to all, Ctrl+L forwards, Delete
 // puts it in the Bin, F5 checks for new mail now, Escape clears the
@@ -29,6 +40,7 @@ use local postman
 use local mail
 use local windows
 use local sync
+use local watcher
 
 const int TOP = 52          // the bar
 const int FOLDERS = 210     // the folders' card
@@ -50,6 +62,8 @@ const int ACTION = 7
 const int ATTACHMENT = 8
 const int BACK = 9
 const int ADD_ACCOUNT = 10
+const int EARLIER = 11      // another message of the conversation read
+const int WATCHED = 8       // accounts whose inboxes are watched (IDLE); more are checked every few minutes
 
 struct zone {
 	int Kind
@@ -100,6 +114,17 @@ object cabmail : gui.window {
 	postman Checker        // checks an account can log in before it's added
 	bool CheckerBusy
 	list int Waits         // each account's folders asked for, but not come yet (0 or 1)
+	list watcher Watchers  // each account's inbox watched: made once (WATCHED of them), never moved while one waits
+	list bool Watching
+	list long WatchAt      // when it's watched again (after a wait, at once; after trouble, a minute on)
+	list bool NoIdle       // its server can't wait so: checked every few minutes instead
+	int Rounds             // the checks every few minutes: watched accounts' folders every fourth
+	list int ThreadSize    // each shown row's conversation: how many messages (in Listed)
+	long SearchAt          // when the server's searched for what's typed (0: not to be)
+	str SearchedFor        // what it was searched for last
+	int Searching          // searches not come back yet
+	long AutoKeepAt        // when what's being written is kept as a draft next (0: nothing being written)
+	str Keeping            // what was written as it went to be kept
 	syncer Syncer          // the accounts synced with your other computers (through Cabweb's sync)
 	bool Syncing
 	str Synced             // how the last sync went, for the accounts window
@@ -127,8 +152,16 @@ object cabmail : gui.window {
 		on_key typed
 		on_focus focused
 		every time.milliseconds(100), tick
-		every time.minutes(3), check_all
+		every time.minutes(3), check_some
 		every time.minutes(10), sync_now
+		// (the watchers, all made now: a list that grew would move one waiting)
+		for I in WATCHED {
+			watcher Each
+			Watchers.add Each
+			Watching.add false
+			WatchAt.add 0
+			NoIdle.add false
+		}
 		Accounts = accounts.load
 		set_up_postmen
 		check_all
@@ -188,7 +221,8 @@ object cabmail : gui.window {
 		Postmen[Acc].Uid = J.Uid
 		Postmen[Acc].To = J.To.copy
 		Postmen[Acc].Which = J.Which
-		Postmen[Acc].Most = MOST
+		Postmen[Acc].Most = J.Kind == "search" ? 50 : MOST
+		Postmen[Acc].Words = J.Kind == "search" ? J.To.copy : ""
 		Doing[Acc] = J
 		Busy[Acc] = true
 		Postmen[Acc].start
@@ -202,7 +236,14 @@ object cabmail : gui.window {
 				// (joined, so it can be started again)
 				Postmen[I].wait
 				Busy[I] = false
-				if WriterAcc == (int)I && Doing[I].Kind == "send" {
+				if WriterAcc == (int)I && Doing[I].Kind == "draft" {
+					WriterAcc = -1
+					Writer.kept Postmen[I].Problem, Keeping
+					if Postmen[I].Problem.length == 0 {
+						Writer.DraftUid = 0
+						job_for (int)I, "folders", "", 0, "", 0
+					}
+				} else if WriterAcc == (int)I && Doing[I].Kind == "send" {
 					WriterAcc = -1
 					Writer.sent Postmen[I].Problem
 					if Postmen[I].Problem.length == 0 {
@@ -228,10 +269,36 @@ object cabmail : gui.window {
 			add_checked
 			Changed = true
 		}
+		watch_tick
+		// the server searched, a moment after the typing stopped
+		if SearchAt > 0 && gui.now_ms >= SearchAt {
+			SearchAt = 0
+			search_server
+			Changed = true
+		}
 		// (what the other windows asked)
 		if Writer.Asked == "send" && WriterAcc < 0 {
 			Writer.Asked = ""
 			send_written
+		} else if Writer.Asked == "draft" && WriterAcc < 0 {
+			Writer.Asked = ""
+			keep_written
+		} else if Writer.Asked == "discard" && WriterAcc < 0 {
+			Writer.Asked = ""
+			drop_written
+		}
+		// what's being written, kept as a draft every minute (if it's changed)
+		if Writer.showing {
+			if AutoKeepAt == 0 {
+				AutoKeepAt = gui.now_ms + 60000
+			} else if gui.now_ms >= AutoKeepAt {
+				AutoKeepAt = gui.now_ms + 60000
+				if WriterAcc < 0 && Writer.worth_keeping {
+					keep_written
+				}
+			}
+		} else {
+			AutoKeepAt = 0
 		}
 		if AccountsWindow.Asked == "add" && !CheckerBusy {
 			AccountsWindow.Asked = ""
@@ -269,6 +336,9 @@ object cabmail : gui.window {
 			Waits[Acc] = 0
 		} else if J.Kind == "list" {
 			got_list Acc, J.Folder, Out
+		} else if J.Kind == "search" {
+			Searching -= 1
+			got_found Acc, J.Folder, J.To, Out
 		} else if J.Kind == "open" {
 			if Open >= 0 && Open < Listed.length && Listed[Open].Acc == Acc && Listed[Open].Uid == J.Uid && json.can_read(Out) {
 				Opened = json.read Out
@@ -284,11 +354,15 @@ object cabmail : gui.window {
 				Listed[Open].Seen = true
 				Loading = false
 				BodyScroll = 0.0
+				// (a draft: written on again)
+				if mail.kind_of(Listed[Open].Folder) == "drafts" {
+					edit_draft
+				}
 			}
 		} else if J.Kind == "attachment" {
 			Note = "Saved in Downloads"
 			desktop.open J.To
-		} else if J.Kind == "move" || J.Kind == "delete" {
+		} else if J.Kind == "move" || J.Kind == "delete" || J.Kind == "drop_draft" {
 			job_for Acc, "folders", "", 0, "", 0
 		}
 	}
@@ -343,6 +417,68 @@ object cabmail : gui.window {
 	}
 
 	// every account's folders asked for again (and with them, the folder shown)
+	// the check every few minutes: accounts whose inboxes are watched
+	// (their new mail's told of at once) only every fourth time, for their
+	// other folders' counts
+	void check_some {
+		Rounds++
+		for I in Accounts.length {
+			bool Watched = I < WATCHED && !NoIdle[I] && Watching[I]
+			if Waits[I] == 0 && (!Watched || Rounds % 4 == 0) {
+				Waits[I] = 1
+				job_for (int)I, "folders", "", 0, "", 0
+			}
+		}
+		C.redraw
+	}
+
+	// ---- new mail, as the server tells of it
+
+	str inbox_name int Acc const {
+		for F in Folders {
+			if F.Acc == Acc && F.Kind == "inbox" {
+				return F.Name.copy
+			}
+		}
+		return ""
+	}
+
+	// each account's inbox watched; what a watch said, taken
+	void watch_tick {
+		long Now = gui.now_ms
+		for I in WATCHED {
+			if Watching[I] && Watchers[I].is_done {
+				Watchers[I].wait
+				Watching[I] = false
+				bool Same = I < Accounts.length && Watchers[I].A.Address == Accounts[I].Address
+				if Watchers[I].NoIdle {
+					NoIdle[I] = true
+				} else if Watchers[I].Problem.length > 0 {
+					WatchAt[I] = Now + 60000
+				} else {
+					WatchAt[I] = Now
+					if Same && Watchers[I].Out == "changed" {
+						// (what's come: the folders' counts, and the list if it's shown)
+						if Waits[I] == 0 {
+							Waits[I] = 1
+							job_for (int)I, "folders", "", 0, "", 0
+						}
+					}
+				}
+			}
+			if !Watching[I] && !NoIdle[I] && I < Accounts.length && Now >= WatchAt[I] {
+				str Inbox = inbox_name((int)I)
+				if Inbox.length > 0 {
+					Watchers[I].A = Accounts[I].copy
+					Watchers[I].Password = accounts.password Accounts[I].Address
+					Watchers[I].Folder = Inbox
+					Watching[I] = true
+					Watchers[I].start
+				}
+			}
+		}
+	}
+
 	void check_all {
 		for I in Accounts.length {
 			if Waits[I] == 0 {
@@ -443,18 +579,81 @@ object cabmail : gui.window {
 		filter
 	}
 
-	// the search: who it's from and the subject
+	// each message's conversation: by what it answers; an answer with none
+	// found (Re: Lesson, the beginning not here) put with the one of its
+	// subject, if there's one
+	void find_threads {
+		for I in Listed.length {
+			Listed[I].Thread = mail.thread_of Listed[I]
+		}
+		for I in Listed.length {
+			if !mail.answers(Listed[I].Subject) {
+				continue
+			}
+			int Alone = 0
+			for J in Listed.length {
+				if Listed[J].Thread == Listed[I].Thread {
+					Alone++
+				}
+			}
+			if Alone > 1 {
+				continue
+			}
+			str Plain = mail.plain_subject Listed[I].Subject
+			for J in Listed.length {
+				if J != I && Listed[J].Acc == Listed[I].Acc && mail.plain_subject(Listed[J].Subject) == Plain {
+					Listed[I].Thread = Listed[J].Thread.copy
+					break
+				}
+			}
+		}
+	}
+
+	// the conversation's messages not yet read
+	bool thread_unread const str &Thread const {
+		for M in Listed {
+			if M.Thread == Thread && !M.Seen {
+				return true
+			}
+		}
+		return false
+	}
+
+	// the search: who it's from and the subject (and, a moment after,
+	// what the server finds); with none, a conversation's a row, its newest
 	void filter {
 		Shown.clear
+		ThreadSize.clear
+		find_threads
 		str T = Typed.lower
+		bool Together = T.length == 0 && mail.kind_of(ViewFolder) != "drafts"
 		for I in Listed.length {
-			if T.length == 0 || Listed[I].Name.lower.contains(T) || Listed[I].Address.lower.contains(T) || Listed[I].Subject.lower.contains(T) {
+			bool Here = T.length == 0 || Listed[I].Name.lower.contains(T) || Listed[I].Address.lower.contains(T) || Listed[I].Subject.lower.contains(T)
+			bool Server = Listed[I].Found && T.length > 0 && Typed == SearchedFor
+			if !Here && !Server {
+				continue
+			}
+			if Listed[I].Found && T.length == 0 {
+				continue
+			}
+			int Row = -1
+			if Together {
+				for S in Shown.length {
+					if Listed[Shown[S]].Thread == Listed[I].Thread {
+						Row = (int)S
+					}
+				}
+			}
+			if Row >= 0 {
+				ThreadSize[Row] += 1
+			} else {
 				Shown.add (int)I
+				ThreadSize.add 1
 			}
 		}
 		Cursor = -1
 		for I in Shown.length {
-			if Shown[I] == Open {
+			if Shown[I] == Open || (Open >= 0 && Open < Listed.length && Together && Listed[Shown[I]].Thread == Listed[Open].Thread) {
 				Cursor = (int)I
 			}
 		}
@@ -462,6 +661,98 @@ object cabmail : gui.window {
 			Cursor = 0
 		}
 		C.redraw
+	}
+
+	// typed: searched for on the server too, in a moment (searched for
+	// before, those it found let go)
+	void search_soon {
+		SearchAt = Typed.trim.length >= 3 ? gui.now_ms + 700 : 0
+		if Typed.length == 0 {
+			drop_found
+		}
+	}
+
+	void drop_found {
+		list mail Kept
+		for M in Listed {
+			if !M.Found {
+				Kept.add M.copy
+			}
+		}
+		if Kept.length != Listed.length {
+			long OpenUid = Open >= 0 && Open < Listed.length ? Listed[Open].Uid : -1
+			int OpenAcc = Open >= 0 && Open < Listed.length ? Listed[Open].Acc : -1
+			Listed = Kept
+			Open = -1
+			for I in Listed.length {
+				if Listed[I].Uid == OpenUid && Listed[I].Acc == OpenAcc {
+					Open = (int)I
+				}
+			}
+		}
+		SearchedFor = ""
+	}
+
+	// the folder shown (every inbox: each), searched on its server
+	void search_server {
+		str Words = Typed.trim
+		if Words.length < 3 || Typed == SearchedFor {
+			return
+		}
+		drop_found
+		SearchedFor = Typed.copy
+		Searching = 0
+		str For = Typed.copy
+		if ViewAcc < 0 {
+			list folder Inboxes
+			for F in Folders {
+				if F.Kind == "inbox" {
+					Inboxes.add F.copy
+				}
+			}
+			for F in Inboxes {
+				job_for F.Acc, "search", F.Name, 0, For, 0
+				Searching++
+			}
+		} else {
+			str Name = ViewFolder.copy
+			job_for ViewAcc, "search", Name, 0, For, 0
+			Searching++
+		}
+		Note = "Searching the server…"
+	}
+
+	// what the server found: those not listed already, added after them
+	void got_found int Acc, const str &Folder, const str &For, const str &Out {
+		if For != Typed || !json.can_read(Out) {
+			return
+		}
+		json J = json.read Out
+		int More = 0
+		for I in J.length {
+			mail M = mail.from_json J[I], Acc, Folder
+			bool There = false
+			for L in Listed {
+				if L.Acc == Acc && L.Folder == Folder && L.Uid == M.Uid {
+					There = true
+				}
+			}
+			if !There {
+				M.Found = true
+				Listed.add M
+				More++
+			}
+		}
+		if Searching <= 0 {
+			int All = 0
+			for L in Listed {
+				if L.Found {
+					All++
+				}
+			}
+			Note = All > 0 ? "Found " + All.text + " more on the server" : "Nothing more on the server"
+		}
+		filter
 	}
 
 	void open_message int Index {
@@ -597,7 +888,88 @@ object cabmail : gui.window {
 			Body = signature_of(Acc) + "\n\nOn " + mail.full_when(M.When) + ", " + M.Name + " wrote:\n" + Quoted
 		}
 		Writer.begin from_lines, Acc, ToWho, CcWho, About, Body
+		// (an answer: kept with its conversation)
+		if How != "forward" {
+			Writer.ReplyId = M.Id.copy
+			Writer.ReplyRefs = M.Refs.copy
+		}
 		Writer.show
+	}
+
+	// a draft opened: written on again (kept again, it replaces this one)
+	void edit_draft {
+		mail M = Listed[Open].copy
+		str Cc = Opened.is_lookup ? Opened["cc"].str_or("") : ""
+		str Text = Opened.is_lookup ? Opened["text"].str_or("") : ""
+		str Subject = M.Subject == "(no subject)" ? "" : M.Subject.copy
+		Writer.begin from_lines, M.Acc, M.To, Cc, Subject, Text
+		Writer.DraftUid = M.Uid
+		Writer.DraftAcc = M.Acc
+		if Opened.is_lookup && Opened["draft"].str_or("") == "yes" && M.Id.length > 0 {
+			Writer.DraftKey = M.Id.copy
+		}
+		Writer.show
+		Writer.KeptAs = Writer.now_written
+	}
+
+	// the postman given what's written (to send it, or keep it)
+	void hand_written int Acc {
+		Postmen[Acc].From = Accounts[Acc].Name.length > 0 ? Accounts[Acc].Name + " <" + Accounts[Acc].Address + ">" : Accounts[Acc].Address.copy
+		Postmen[Acc].Recipients = mail.addresses Writer.To.text
+		Postmen[Acc].Copied = mail.addresses Writer.Cc.text
+		Postmen[Acc].Hidden = mail.addresses Writer.Bcc.text
+		Postmen[Acc].Subject = Writer.Subject.text
+		Postmen[Acc].Text = Writer.Body.text
+		Postmen[Acc].Attached = Writer.Attached.copy
+		Postmen[Acc].ReplyId = Writer.ReplyId.copy
+		Postmen[Acc].ReplyRefs = Writer.ReplyRefs.copy
+		Postmen[Acc].DraftsFolder = folder_of_kind Acc, "drafts"
+		Postmen[Acc].DraftKey = Writer.Kept || Writer.DraftUid > 0 ? Writer.DraftKey.copy : ""
+		Postmen[Acc].DraftUid = Writer.DraftAcc == Acc ? Writer.DraftUid : 0
+	}
+
+	// what's written kept in the account's Drafts
+	void keep_written {
+		int Acc = Writer.From.selected
+		if Acc < 0 || Acc >= Postmen.length {
+			return
+		}
+		if folder_of_kind(Acc, "drafts").length == 0 {
+			Writer.kept "the account has no Drafts folder", ""
+			return
+		}
+		if Busy[Acc] {
+			Writer.Asked = "draft"
+			return
+		}
+		hand_written Acc
+		postman &P = Postmen[Acc]
+		P.DraftKey = Writer.DraftKey.copy
+		P.Job = "draft"
+		Keeping = Writer.now_written
+		Doing[Acc] = job{.Kind = "draft"}
+		Busy[Acc] = true
+		WriterAcc = Acc
+		P.start
+	}
+
+	// the draft kept of what's written (or it was opened from), put away
+	void drop_written {
+		int Acc = Writer.DraftAcc >= 0 ? Writer.DraftAcc : Writer.From.selected
+		if Acc < 0 || Acc >= Postmen.length {
+			return
+		}
+		if Busy[Acc] {
+			Writer.Asked = "discard"
+			return
+		}
+		hand_written Acc
+		postman &P = Postmen[Acc]
+		P.DraftKey = Writer.Kept ? Writer.DraftKey.copy : ""
+		P.Job = "drop_draft"
+		Doing[Acc] = job{.Kind = "drop_draft"}
+		Busy[Acc] = true
+		P.start
 	}
 
 	void send_written {
@@ -612,15 +984,9 @@ object cabmail : gui.window {
 			return
 		}
 		str Sent = folder_of_kind Acc, "sent"
+		hand_written Acc
 		postman &P = Postmen[Acc]
 		P.Job = "send"
-		P.From = Accounts[Acc].Name.length > 0 ? Accounts[Acc].Name + " <" + Accounts[Acc].Address + ">" : Accounts[Acc].Address.copy
-		P.Recipients = mail.addresses Writer.To.text
-		P.Copied = mail.addresses Writer.Cc.text
-		P.Hidden = mail.addresses Writer.Bcc.text
-		P.Subject = Writer.Subject.text
-		P.Text = Writer.Body.text
-		P.Attached = Writer.Attached.copy
 		P.SentFolder = Sent
 		Doing[Acc] = job{.Kind = "send"}
 		Busy[Acc] = true
@@ -959,6 +1325,9 @@ object cabmail : gui.window {
 						C.round_rectangle X + 6.5, Y + 0.5, W - 13.0, (double)ROW - 3.0, look.control_radius
 					}
 				}
+				int Size = S < ThreadSize.length ? ThreadSize[S] : 1
+				bool Unread = Size > 1 ? thread_unread(M.Thread) : !M.Seen
+				M.Seen = !Unread
 				if !M.Seen {
 					C.set_color ACCENT
 					C.fill_circle X + 18.0, Y + 16.0, 4.0
@@ -971,7 +1340,24 @@ object cabmail : gui.window {
 				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
 				C.set_color TEXT
 				str Who = Many ? M.Name + " · " + Accounts[M.Acc].Name : M.Name.copy
-				C.write X + 30.0, Y + 9.0, look.fitted(C, Who, W - 60.0 - Ww)
+				// (a conversation: how many there are in it, in a little pill)
+				double Pill = 0.0
+				str Count = Size.text
+				if Size > 1 {
+					C.set_font "Sans Bold 11"
+					Pill = C.text_width(Count) + 14.0
+					C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+				}
+				str Shown2 = look.fitted C, Who, W - 60.0 - Ww - Pill
+				C.write X + 30.0, Y + 9.0, Shown2
+				if Size > 1 {
+					double Px = X + 34.0 + C.text_width(Shown2)
+					C.set_color BORDER
+					C.fill_round_rectangle Px, Y + 9.0, Pill, 18.0, 9.0
+					C.set_font "Sans Bold 11"
+					C.set_color SUBTEXT
+					C.write Px + 7.0, Y + 11.0, Count
+				}
 				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
 				C.set_color M.Seen ? SUBTEXT.copy : TEXT.copy
 				C.write X + 30.0, Y + 31.0, look.fitted(C, M.Subject, W - 48.0)
@@ -1063,6 +1449,37 @@ object cabmail : gui.window {
 		str When = mail.full_when M.When
 		C.write X + W - 28.0 - C.text_width(When), Y + 1.0, When
 		Y += 52.0
+		// the conversation's others, newest first, as chips: a click reads one
+		list int Others
+		if Typed.length == 0 {
+			for I in Listed.length {
+				if (int)I != Open && Listed[I].Thread == M.Thread && !Listed[I].Found {
+					Others.add (int)I
+				}
+			}
+		}
+		if Others.length > 0 {
+			C.set_font "Sans 12"
+			C.set_color SUBTEXT
+			str Says = Others.length == 1 ? "1 more in this conversation" : Others.length.text + " more in this conversation"
+			C.write L, Y, Says
+			Y += 20.0
+			double Ox = L
+			for I in Others {
+				str Chip = Listed[I].Name + " · " + mail.when_text(Listed[I].When)
+				double Cw = C.text_width(Chip) + 20.0
+				if Ox + Cw > X + W - 28.0 {
+					break
+				}
+				C.set_color lit(EARLIER, I) ? BORDER.copy : FIELD.copy
+				C.fill_round_rectangle Ox, Y, Cw, 26.0, 13.0
+				C.set_color Listed[I].Seen ? SUBTEXT.copy : TEXT.copy
+				C.write Ox + 10.0, Y + 5.0, Chip
+				zone_at EARLIER, I, "", Ox, Y, Cw, 26.0
+				Ox += Cw + 6.0
+			}
+			Y += 36.0
+		}
 		C.set_color BORDER
 		C.fill_rectangle L, Y, W - 56.0, 1.0
 		Y += 16.0
@@ -1159,6 +1576,8 @@ object cabmail : gui.window {
 		} else if Z.Kind == MESSAGE {
 			Cursor = Z.Index
 			open_message Shown[Z.Index]
+		} else if Z.Kind == EARLIER {
+			open_message Z.Index
 		} else if Z.Kind == BACK {
 			Open = -1
 		} else if Z.Kind == ACTION {
@@ -1241,6 +1660,7 @@ object cabmail : gui.window {
 		} else if K == "escape" {
 			if Typed.length > 0 {
 				Typed = ""
+				search_soon
 				filter
 			} else if !wide {
 				Open = -1
@@ -1252,13 +1672,16 @@ object cabmail : gui.window {
 					Cut--
 				}
 				Typed = Cut > 0 ? Typed[0 to Cut - 1] : ""
+				search_soon
 				filter
 			}
 		} else if K == " " || K == "space" {
 			Typed += " "
+			search_soon
 			filter
 		} else if K.length >= 1 && !K.contains("+") && (K.length == 1 || look.inside_a_letter(K, 1)) {
 			Typed += K
+			search_soon
 			filter
 		}
 		C.redraw
