@@ -175,7 +175,8 @@ object postman : threads.worker {
 	// what a server's error means, in words
 	str said const str &Error {
 		if Error.contains("Login denied") || Error.contains("AUTHENTICATIONFAILED") || Error.contains("authentication") {
-			return "The server turned the login down: check the password (some providers want an app password)."
+			// (what the server said, too: why, in its own words)
+			return "The server turned the login down: check the password (some providers want an app password). It said: " + Error
 		}
 		if Error.contains "resolve" {
 			return "There's no server by that name, or no network."
