@@ -41,6 +41,7 @@ use local mail
 use local windows
 use local sync
 use local watcher
+use local cache
 
 const int TOP = 52          // the bar
 const int FOLDERS = 210     // the folders' card
@@ -63,6 +64,9 @@ const int ATTACHMENT = 8
 const int BACK = 9
 const int ADD_ACCOUNT = 10
 const int EARLIER = 11      // another message of the conversation read
+const int MENU = 12         // on a phone: the folders, slid out from the left
+const int AWAY = 13         // on a phone: behind the folders (closes them)
+const int DRAWER = 300      // on a phone: the folders' width, at most
 const int WATCHED = 8       // accounts whose inboxes are watched (IDLE); more are checked every few minutes
 
 struct zone {
@@ -128,6 +132,10 @@ object cabmail : gui.window {
 	syncer Syncer          // the accounts synced with your other computers (through Cabweb's sync)
 	bool Syncing
 	str Synced             // how the last sync went, for the accounts window
+	bool Phone             // one window, a phone's: the list, or the message, the folders slid out over them
+	bool Drawer            // (on a phone) the folders out
+	bool Starting          // the folders as they were kept, before they're fetched: nothing asked for
+	bool Tell              // what's listed and opened, said (CABMAIL_TELL, for the tests)
 
 	void build {
 		set_title "CabMail"
@@ -139,8 +147,10 @@ object cabmail : gui.window {
 				set_size Wh[0].to_int, Wh[1].to_int
 			}
 		}
+		Phone = gui.one_window
+		Tell = shell.has "CABMAIL_TELL"
 		set_background "transparent"
-		if !look.cards {
+		if !look.cards || Phone {
 			set_margin 0
 		}
 		C = add_canvas 0, 0
@@ -149,6 +159,7 @@ object cabmail : gui.window {
 		C.on_click clicked
 		C.on_mouse_move moved
 		C.on_wheel wheeled
+		C.on_pan panned
 		on_key typed
 		on_focus focused
 		every time.milliseconds(100), tick
@@ -164,6 +175,7 @@ object cabmail : gui.window {
 		}
 		Accounts = accounts.load
 		set_up_postmen
+		show_kept_folders
 		check_all
 		sync_now
 	}
@@ -332,14 +344,23 @@ object cabmail : gui.window {
 		if J.Kind == "folders" {
 			Trouble = ""
 			Note = "Checked " + mail.when_text(mail.now_seconds)
+			if json.can_read Out {
+				cache.keep_list Accounts[Acc].Address, "(folders)", Out
+			}
 			got_folders Acc, Out
 			Waits[Acc] = 0
 		} else if J.Kind == "list" {
+			if json.can_read Out {
+				cache.keep_list Accounts[Acc].Address, J.Folder, Out
+			}
 			got_list Acc, J.Folder, Out
 		} else if J.Kind == "search" {
 			Searching -= 1
 			got_found Acc, J.Folder, J.To, Out
 		} else if J.Kind == "open" {
+			if json.can_read(Out) && mail.kind_of(J.Folder) != "drafts" {
+				cache.keep_message Accounts[Acc].Address, J.Folder, J.Uid, Out
+			}
 			if Open >= 0 && Open < Listed.length && Listed[Open].Acc == Acc && Listed[Open].Uid == J.Uid && json.can_read(Out) {
 				Opened = json.read Out
 				if !Listed[Open].Seen {
@@ -399,6 +420,9 @@ object cabmail : gui.window {
 			}
 		}
 		Folders = Kept
+		if Starting {
+			return
+		}
 		// the folder shown is listed again, as it may have changed
 		if ViewFolder.length == 0 && ViewAcc < 0 {
 			list str Inboxes
@@ -526,10 +550,48 @@ object cabmail : gui.window {
 			for F in Inboxes {
 				job_for F.Acc, "list", F.Name, 0, "", 0
 			}
+			// (what was fetched last, shown till the new comes)
+			for F in Inboxes {
+				show_kept F.Acc, F.Name
+			}
 		} else {
 			job_for Acc, "list", Name, 0, "", 0
+			show_kept Acc, Name
 		}
 		C.redraw
+	}
+
+	// the folders, and every inbox's list, as they were fetched last: shown
+	// at once, while they're fetched again
+	void show_kept_folders {
+		Starting = true
+		for A in Accounts.length {
+			str Kept = cache.list_of Accounts[A].Address, "(folders)"
+			if Kept.length > 0 {
+				got_folders (int)A, Kept
+			}
+		}
+		Starting = false
+		list folder Inboxes
+		for F in Folders {
+			if F.Kind == "inbox" {
+				Inboxes.add F.copy
+			}
+		}
+		for F in Inboxes {
+			show_kept F.Acc, F.Name
+		}
+	}
+
+	// a folder's list as it was fetched last, if it's kept
+	void show_kept int Acc, const str &Folder {
+		if Acc < 0 || Acc >= Accounts.length {
+			return
+		}
+		str Kept = cache.list_of Accounts[Acc].Address, Folder
+		if Kept.length > 0 {
+			got_list Acc, Folder, Kept
+		}
 	}
 
 	// ---- the list
@@ -660,6 +722,9 @@ object cabmail : gui.window {
 		if Cursor < 0 && Shown.length > 0 && Typed.length > 0 {
 			Cursor = 0
 		}
+		if Tell {
+			print "listed: " + Shown.length.text + (Shown.length > 0 ? ", the first " + Listed[Shown[0]].Subject : "") + "\n"
+		}
 		C.redraw
 	}
 
@@ -765,6 +830,22 @@ object cabmail : gui.window {
 		Loading = true
 		BodyScroll = 0.0
 		mail M = Listed[Index].copy
+		// (read before: shown at once, from what was kept; asked for again
+		// only if the server's to mark it read)
+		if mail.kind_of(M.Folder) != "drafts" && M.Acc >= 0 && M.Acc < Accounts.length {
+			str Kept = cache.message Accounts[M.Acc].Address, M.Folder, M.Uid
+			if Kept.length > 0 && json.can_read(Kept) {
+				Opened = json.read Kept
+				Loading = false
+				if Tell {
+					print "opened, as it was kept: " + M.Subject + "\n"
+				}
+				if M.Seen {
+					C.redraw
+					return
+				}
+			}
+		}
 		job_for M.Acc, "open", M.Folder, M.Uid, "", 0
 		C.redraw
 	}
@@ -789,6 +870,7 @@ object cabmail : gui.window {
 		if To == M.Folder {
 			return
 		}
+		cache.forget_message Accounts[M.Acc].Address, M.Folder, M.Uid
 		if To.length > 0 {
 			job_for M.Acc, "move", M.Folder, M.Uid, To, 0
 		} else if Kind == "bin" {
@@ -1093,6 +1175,7 @@ object cabmail : gui.window {
 			return
 		}
 		accounts.forget_password Accounts[Which].Address
+		cache.forget_account Accounts[Which].Address
 		// (remembered as removed, so another computer's sync doesn't bring it back)
 		list removed Gone = sync.load_removed
 		Gone.add removed{.Address = Accounts[Which].Address.copy, .Changed = mail.now_seconds * 1000}
@@ -1110,7 +1193,7 @@ object cabmail : gui.window {
 	// ---- the layout
 
 	bool wide const {
-		return C.width >= WIDE_ENOUGH
+		return !Phone && C.width >= WIDE_ENOUGH
 	}
 
 	double gap const {
@@ -1119,7 +1202,7 @@ object cabmail : gui.window {
 
 	// where the list and the message are: x and width
 	double list_x const {
-		return (double)FOLDERS + gap
+		return Phone ? 0.0 : (double)FOLDERS + gap
 	}
 
 	double list_w const {
@@ -1138,7 +1221,13 @@ object cabmail : gui.window {
 	}
 
 	double body_top const {
-		return (double)TOP + gap
+		return Phone ? (double)TOP : (double)TOP + gap
+	}
+
+	// (on a phone) the folders' width, slid out
+	double drawer_w const {
+		double W = (double)C.width - 56.0
+		return W > (double)DRAWER ? (double)DRAWER : W
 	}
 
 	double body_h const {
@@ -1151,7 +1240,7 @@ object cabmail : gui.window {
 	}
 
 	str edge const {
-		return has_focus ? ACCENT.copy : BORDER.copy
+		return has_focus && !Phone ? ACCENT.copy : BORDER.copy
 	}
 
 	void zone_at int Kind, int Index, const str &Does, double X, double Y, double W, double H {
@@ -1171,6 +1260,10 @@ object cabmail : gui.window {
 	void draw {
 		Zones.clear
 		C.fill_with look.window_fill
+		if Phone {
+			draw_phone
+			return
+		}
 		draw_bar
 		draw_folders
 		if Accounts.length == 0 {
@@ -1247,9 +1340,10 @@ object cabmail : gui.window {
 		double Y0 = body_top
 		double H = body_h
 		str E = edge
-		look.card_edged C, 0.0, Y0, (double)FOLDERS, H, E
+		double Fw = folders_w
+		look.card_edged C, 0.0, Y0, Fw, H, E
 		double Y = Y0 + 10.0
-		C.clip 0.0, Y0, (double)FOLDERS, H
+		C.clip 0.0, Y0, Fw, H
 		// every inbox
 		folder_row Y, "inbox", "All inboxes", unread_inboxes, ViewAcc < 0 && ViewFolder.length == 0, -1
 		Y += (double)FOLDER_ROW + 2.0
@@ -1257,7 +1351,7 @@ object cabmail : gui.window {
 			C.set_font "Sans Bold 11"
 			C.set_color SUBTEXT
 			Y += 10.0
-			C.write 18.0, Y, look.fitted(C, Accounts[A].Name.upper, (double)FOLDERS - 36.0)
+			C.write 18.0, Y, look.fitted(C, Accounts[A].Name.upper, Fw - 36.0)
 			Y += 20.0
 			for I in Folders.length {
 				if Folders[I].Acc == (int)A {
@@ -1271,9 +1365,13 @@ object cabmail : gui.window {
 		C.unclip
 	}
 
+	double folders_w const {
+		return Phone ? drawer_w : (double)FOLDERS
+	}
+
 	void folder_row double Y, const str &Icon, const str &Title, long Count, bool Chosen, int Index {
 		double X = 8.0
-		double W = (double)FOLDERS - 16.0
+		double W = folders_w - 16.0
 		bool On = lit FOLDER, Index
 		if Chosen || On {
 			C.set_color Chosen ? ACCENT.copy : BORDER.copy
@@ -1403,28 +1501,46 @@ object cabmail : gui.window {
 		double Y = Y0 + 20.0
 		// the actions
 		double Bx = L
-		if !wide {
-			button Bx, Y, 80.0, "left", "Back", false, BACK, 0, ""
-			Bx += 88.0
+		if Phone {
+			L = X + 16.0
+			Bx = L
 		}
-		button Bx, Y, 86.0, "reply", "Reply", false, ACTION, 0, "reply"
-		Bx += 94.0
-		button Bx, Y, 104.0, "reply_all", "Reply all", false, ACTION, 1, "all"
-		Bx += 112.0
-		button Bx, Y, 100.0, "forward", "Forward", false, ACTION, 2, "forward"
-		double Rx = X + W - 28.0 - 80.0
-		if Rx > Bx + 110.0 {
-			button Rx, Y, 80.0, "trash", "Bin", false, ACTION, 4, "bin"
-			Rx -= 102.0
-			if !(folder_of_kind(M.Acc, "archive") == M.Folder) {
-				button Rx, Y, 94.0, "archive", "Archive", false, ACTION, 3, "archive"
+		if Phone {
+			// (icons alone: Back's in the bar above)
+			list str Icons = {"reply", "reply_all", "forward", "archive", "trash"}
+			list str Does = {"reply", "all", "forward", "archive", "bin"}
+			double Step = (W - 32.0) / 5.0
+			for I in Icons.length {
+				if I == 3 && folder_of_kind(M.Acc, "archive") == M.Folder {
+					continue
+				}
+				icon_button L + (double)I * Step + (Step - 48.0) / 2.0, Y, Icons[I], ACTION, (int)I, Does[I]
+			}
+		} else {
+			if !wide {
+				button Bx, Y, 80.0, "left", "Back", false, BACK, 0, ""
+				Bx += 88.0
+			}
+			button Bx, Y, 86.0, "reply", "Reply", false, ACTION, 0, "reply"
+			Bx += 94.0
+			button Bx, Y, 104.0, "reply_all", "Reply all", false, ACTION, 1, "all"
+			Bx += 112.0
+			button Bx, Y, 100.0, "forward", "Forward", false, ACTION, 2, "forward"
+			double Rx = X + W - 28.0 - 80.0
+			if Rx > Bx + 110.0 {
+				button Rx, Y, 80.0, "trash", "Bin", false, ACTION, 4, "bin"
+				Rx -= 102.0
+				if !(folder_of_kind(M.Acc, "archive") == M.Folder) {
+					button Rx, Y, 94.0, "archive", "Archive", false, ACTION, 3, "archive"
+				}
 			}
 		}
 		Y += 54.0
 		// the subject, who it's from, to whom, when
 		C.set_font "Sans Bold 20"
 		C.set_color TEXT
-		list str Heads = mail.wrapped C, M.Subject, W - 56.0
+		double Inner = X + W - L - (Phone ? 16.0 : 28.0)
+		list str Heads = mail.wrapped C, M.Subject, Inner
 		for Line in Heads {
 			if Heads.length > 2 && Y > Y0 + 140.0 {
 				break
@@ -1439,16 +1555,27 @@ object cabmail : gui.window {
 		C.set_color ON_ACCENT
 		look.write_centered C, L + 18.0, Y + 10.0, mail.initials(M.Name)
 		C.set_color TEXT
-		C.write L + 48.0, Y + 1.0, look.fitted(C, M.Name, W * 0.5)
-		double Nw = C.text_width look.fitted(C, M.Name, W * 0.5)
-		C.set_font "Sans 13"
-		C.set_color SUBTEXT
-		C.write L + 56.0 + Nw, Y + 1.0, look.fitted(C, M.Address, W - 140.0 - Nw - 180.0)
-		str To = "To " + M.To
-		C.write L + 48.0, Y + 21.0, look.fitted(C, To, W - 120.0 - 180.0)
-		str When = mail.full_when M.When
-		C.write X + W - 28.0 - C.text_width(When), Y + 1.0, When
-		Y += 52.0
+		if Phone {
+			// (one under another: who, their address, to whom, when)
+			C.write L + 48.0, Y + 1.0, look.fitted(C, M.Name, Inner - 48.0)
+			C.set_font "Sans 13"
+			C.set_color SUBTEXT
+			C.write L + 48.0, Y + 21.0, look.fitted(C, M.Address, Inner - 48.0)
+			C.write L + 48.0, Y + 41.0, look.fitted(C, "To " + M.To, Inner - 48.0)
+			C.write L + 48.0, Y + 61.0, mail.full_when(M.When)
+			Y += 92.0
+		} else {
+			C.write L + 48.0, Y + 1.0, look.fitted(C, M.Name, W * 0.5)
+			double Nw = C.text_width look.fitted(C, M.Name, W * 0.5)
+			C.set_font "Sans 13"
+			C.set_color SUBTEXT
+			C.write L + 56.0 + Nw, Y + 1.0, look.fitted(C, M.Address, W - 140.0 - Nw - 180.0)
+			str To = "To " + M.To
+			C.write L + 48.0, Y + 21.0, look.fitted(C, To, W - 120.0 - 180.0)
+			str When = mail.full_when M.When
+			C.write X + W - 28.0 - C.text_width(When), Y + 1.0, When
+			Y += 52.0
+		}
 		// the conversation's others, newest first, as chips: a click reads one
 		list int Others
 		if Typed.length == 0 {
@@ -1468,7 +1595,7 @@ object cabmail : gui.window {
 			for I in Others {
 				str Chip = Listed[I].Name + " · " + mail.when_text(Listed[I].When)
 				double Cw = C.text_width(Chip) + 20.0
-				if Ox + Cw > X + W - 28.0 {
+				if Ox + Cw > L + Inner {
 					break
 				}
 				C.set_color lit(EARLIER, I) ? BORDER.copy : FIELD.copy
@@ -1481,7 +1608,7 @@ object cabmail : gui.window {
 			Y += 36.0
 		}
 		C.set_color BORDER
-		C.fill_rectangle L, Y, W - 56.0, 1.0
+		C.fill_rectangle L, Y, Inner, 1.0
 		Y += 16.0
 		// the attachments, along the bottom; the text, above them, scrolled
 		double Foot = Y0 + H - 16.0
@@ -1494,7 +1621,7 @@ object cabmail : gui.window {
 				str Name = Files[I]["name"].str_or "attachment"
 				str Size = mail.size_text Files[I]["size"].long_or(0)
 				double Aw = C.text_width(Name) + C.text_width(Size) + 54.0
-				if Ax + Aw > X + W - 28.0 {
+				if Ax + Aw > L + Inner {
 					break
 				}
 				C.set_color lit(ATTACHMENT, (int)I) ? BORDER.copy : FIELD.copy
@@ -1509,7 +1636,7 @@ object cabmail : gui.window {
 			}
 			Foot -= 8.0
 		}
-		C.clip L, Y, W - 56.0, Foot - Y
+		C.clip L, Y, Inner, Foot - Y
 		C.set_font "Sans 14"
 		if !Opened.is_lookup {
 			C.set_color SUBTEXT
@@ -1520,7 +1647,7 @@ object cabmail : gui.window {
 				Text = mail.text_of_html Opened["html"].str_or("")
 			}
 			double Ty = Y - BodyScroll
-			for Line in mail.wrapped C, Text, W - 60.0 {
+			for Line in mail.wrapped C, Text, Inner - 4.0 {
 				if Ty > Foot {
 					break
 				}
@@ -1532,6 +1659,140 @@ object cabmail : gui.window {
 			}
 		}
 		C.unclip
+	}
+
+	// ---- on a phone: a bar (the folders, or Back; the folder's name;
+	// Check now, Accounts), the list or the message under it, Write at the
+	// bottom, and the folders slid out from the left over them
+
+	// a round button with an icon alone, 48 across
+	void icon_button double X, double Y, const str &Icon, int Kind, int Index, const str &Does {
+		if lit Kind, Index {
+			C.set_color BORDER
+			C.fill_circle X + 24.0, Y + 17.0, 22.0
+		}
+		look.icon C, Icon, X + 13.0, Y + 6.0, 22.0, TEXT
+		zone_at Kind, Index, Does, X, Y - 4.0, 48.0, 42.0
+	}
+
+	str shown_title const {
+		if ViewAcc < 0 || ViewAcc >= Accounts.length {
+			return "All inboxes"
+		}
+		for F in Folders {
+			if F.Acc == ViewAcc && F.Name == ViewFolder {
+				return mail.folder_title(F) + " · " + Accounts[ViewAcc].Name
+			}
+		}
+		return ViewFolder.copy
+	}
+
+	void draw_phone {
+		double W = (double)C.width
+		double H = (double)C.height
+		// the bar
+		C.set_color CARD
+		C.fill_rectangle 0.0, 0.0, W, (double)TOP
+		C.set_color BORDER
+		C.fill_rectangle 0.0, (double)TOP - 1.0, W, 1.0
+		double By = ((double)TOP - 34.0) / 2.0
+		if reading_alone {
+			icon_button 4.0, By, "left", BACK, 0, ""
+		} else if Accounts.length > 0 {
+			// (three lines: the folders)
+			if lit MENU, 0 {
+				C.set_color BORDER
+				C.fill_circle 28.0, By + 17.0, 22.0
+			}
+			C.set_color TEXT
+			for I in 3 {
+				C.fill_round_rectangle 18.0, By + 9.0 + (double)I * 7.0, 20.0, 2.5, 1.0
+			}
+			zone_at MENU, 0, "", 4.0, 0.0, 48.0, (double)TOP
+		}
+		icon_button W - 52.0, By, "account", ACCOUNTS, 0, ""
+		icon_button W - 100.0, By, "sync", CHECK, 0, ""
+		C.set_font "Sans Bold 16"
+		C.set_color TEXT
+		str Title = Accounts.length == 0 ? "CabMail" : (reading_alone ? "" : shown_title)
+		C.write 58.0, By + 7.0, look.fitted(C, Title, W - 58.0 - 108.0)
+		if Accounts.length == 0 {
+			draw_phone_welcome
+			return
+		}
+		if reading_alone {
+			draw_message
+		} else {
+			draw_list
+			// Write: round, at the bottom on the right
+			double Fx = W - 76.0
+			double Fy = H - 84.0
+			C.set_color ACCENT
+			C.fill_round_rectangle Fx, Fy, 60.0, 60.0, 20.0
+			look.icon C, "write", Fx + 18.0, Fy + 18.0, 24.0, ON_ACCENT
+			zone_at WRITE, 0, "", Fx, Fy, 60.0, 60.0
+			if Trouble.length > 0 {
+				C.set_font "Sans Bold 12"
+				double Tw = C.text_width("Couldn't check") + 24.0
+				C.set_color DANGER
+				C.fill_round_rectangle 16.0, Fy + 18.0, Tw, 26.0, 13.0
+				C.set_color ON_ACCENT
+				C.write 28.0, Fy + 23.0, "Couldn't check"
+			}
+		}
+		if Drawer {
+			// (behind the folders, darkened: a tap there puts them away)
+			C.set_color "#00000088"
+			C.fill_rectangle 0.0, 0.0, W, H
+			zone_at AWAY, 0, "", 0.0, 0.0, W, H
+			C.set_color CARD
+			C.fill_rectangle 0.0, 0.0, drawer_w, (double)TOP + 12.0
+			C.set_font "Sans Bold 16"
+			C.set_color TEXT
+			C.write 20.0, By + 7.0, "CabMail"
+			draw_folders
+		}
+	}
+
+	void draw_phone_welcome {
+		double W = (double)C.width
+		double Y = (double)TOP + 32.0
+		C.set_font "Sans Bold 22"
+		C.set_color TEXT
+		C.write 24.0, Y, "Welcome to CabMail"
+		Y += 44.0
+		C.set_font "Sans 14"
+		C.set_color SUBTEXT
+		for Line in mail.wrapped C, "Add your email account to begin. Your mail stays with your provider, so every computer sees the same folders, and what you've sent.", W - 48.0 {
+			C.write 24.0, Y, Line
+			Y += 22.0
+		}
+		Y += 20.0
+		button 24.0, Y, W - 48.0, "account", "Add an account", true, ADD_ACCOUNT, 0, ""
+	}
+
+	// a finger drawn up or down: the list, or the message, scrolled
+	void panned {
+		if Drawer {
+			return
+		}
+		double Dy = C.pan_dy
+		if reading_alone {
+			BodyScroll -= Dy
+			if BodyScroll < 0.0 {
+				BodyScroll = 0.0
+			}
+		} else {
+			ListScroll -= Dy
+			double Most = (double)(Shown.length * ROW) - body_h + 90.0
+			if ListScroll > Most {
+				ListScroll = Most
+			}
+			if ListScroll < 0.0 {
+				ListScroll = 0.0
+			}
+		}
+		C.redraw
 	}
 
 	// ---- the mouse
@@ -1560,7 +1821,15 @@ object cabmail : gui.window {
 			return
 		}
 		zone Z = Zones[I].copy
-		if Z.Kind == WRITE {
+		if Drawer && Z.Kind != FOLDER {
+			Drawer = false
+			C.redraw
+			return
+		}
+		Drawer = false
+		if Z.Kind == MENU {
+			Drawer = true
+		} else if Z.Kind == WRITE {
 			write_new
 		} else if Z.Kind == CHECK {
 			check_all
@@ -1662,6 +1931,8 @@ object cabmail : gui.window {
 				Typed = ""
 				search_soon
 				filter
+			} else if Drawer {
+				Drawer = false
 			} else if !wide {
 				Open = -1
 			}
