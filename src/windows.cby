@@ -6,7 +6,7 @@
 use gui
 use files
 use local accounts
-use local look
+use look
 
 // ---- writing a message
 
