@@ -6,7 +6,7 @@ use json
 use time
 use shell
 use gui
-use local look
+use look
 
 // a folder of an account's
 struct folder {

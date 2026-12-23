@@ -34,7 +34,7 @@ use shell
 use files
 use directories
 use desktop
-use local look
+use look
 use local accounts
 use local postman
 use local mail
