@@ -37,8 +37,10 @@ test: cabmail
 # Spotlight), made by Cabby's cabby-mac-app; make install on a Mac puts it
 # in /Applications (APPLICATIONS=~/Applications: your own alone)
 APPLICATIONS ?= /Applications
+# (beside the cabby it's built with, if that's Cabby's own folder; else installed)
+CABBY_MAC_APP ?= $(if $(wildcard $(dir $(CABBY))tools/cabby-mac-app),$(dir $(CABBY))tools/cabby-mac-app,cabby-mac-app)
 CabMail.app: cabmail data/cabmail-icon.svg
-	cabby-mac-app CabMail ./cabmail data/cabmail-icon.svg --camera "To scan a sync code's QR code."
+	$(CABBY_MAC_APP) CabMail ./cabmail data/cabmail-icon.svg --camera "To scan a sync code's QR code."
 
 install: cabmail
 	mkdir -p $(dir $(DESTDIR)$(PREFIX)/bin/cabmail)
