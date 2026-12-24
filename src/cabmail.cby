@@ -42,6 +42,7 @@ use local windows
 use local sync
 use local watcher
 use local cache
+use local scan
 
 const int TOP = 52          // the bar
 const int FOLDERS = 210     // the folders' card
@@ -66,6 +67,8 @@ const int ADD_ACCOUNT = 10
 const int EARLIER = 11      // another message of the conversation read
 const int MENU = 12         // on a phone: the folders, slid out from the left
 const int AWAY = 13         // on a phone: behind the folders (closes them)
+const int JOIN_SYNC = 14    // the welcome's "Join your sync": the sync code on the clipboard
+const int SCAN_SYNC = 15    // ... or its QR code scanned
 const int DRAWER = 300      // on a phone: the folders' width, at most
 const int WATCHED = 8       // accounts whose inboxes are watched (IDLE); more are checked every few minutes
 
@@ -242,6 +245,7 @@ object cabmail : gui.window {
 
 	// what's done, looked at as it ticks over
 	void tick {
+		scanned
 		bool Changed = false
 		for I in Postmen.length {
 			if Busy[I] && Postmen[I].is_done {
@@ -1078,6 +1082,46 @@ object cabmail : gui.window {
 
 	// ---- syncing the accounts
 
+	str JoinSaid           // what joining the sync said, on the welcome
+	scanner Scan           // the camera held up to a sync code's QR code
+	bool Scanning
+
+	// joined with a sync code (the clipboard's, or a QR code's): then synced,
+	// which brings the accounts
+	void join_sync const str &Code {
+		if Code.trim.length == 0 {
+			JoinSaid = "Copy the sync code first: Cabweb's Sync page, Show the sync code, then Copy it"
+			C.redraw
+			return
+		}
+		str Why = sync.join Code
+		JoinSaid = Why.length == 0 ? "Joined: your accounts are coming…" : Why.copy
+		C.redraw
+		if Why.length == 0 {
+			sync_now
+		}
+	}
+
+	// (what joining said is good news, not why it didn't work)
+	bool joined_well const {
+		return JoinSaid.starts_with("Joined") || JoinSaid.starts_with("Synced")
+	}
+
+	// (the scanner, looked at while it's open)
+	void scanned {
+		if !Scanning {
+			return
+		}
+		if Scan.Found.length > 0 {
+			Scanning = false
+			str Code = Scan.Found.copy
+			Scan.Found = ""
+			join_sync Code
+		} else if !Scan.showing {
+			Scanning = false
+		}
+	}
+
 	void sync_now {
 		if Syncing || !Syncer.load {
 			if !Syncing {
@@ -1099,11 +1143,19 @@ object cabmail : gui.window {
 	void synced {
 		if Syncer.Problem.length > 0 {
 			Synced = "Couldn't sync: " + Syncer.Problem
+			if JoinSaid.length > 0 {
+				JoinSaid = Synced.copy
+				C.redraw
+			}
 			AccountsWindow.say_sync Synced
 			return
 		}
 		Synced = "Synced with your other computers at " + mail.when_text(mail.now_seconds)
 		AccountsWindow.say_sync Synced
+		if JoinSaid.length > 0 {
+			JoinSaid = Syncer.Merged.length == 0 && Accounts.length == 0 ? "Synced: no accounts are kept there yet. Add one on a computer that syncs, or here" : Synced.copy
+			C.redraw
+		}
 		if !Syncer.Changed {
 			return
 		}
@@ -1481,6 +1533,19 @@ object cabmail : gui.window {
 		C.write X + 40.0, Y0 + 80.0, "Add your email account to begin. Your mail stays with your provider,"
 		C.write X + 40.0, Y0 + 102.0, "so every computer sees the same folders, and what you've sent."
 		button X + 40.0, Y0 + 140.0, 160.0, "account", "Add an account", true, ADD_ACCOUNT, 0, ""
+		if sync.server.length == 0 {
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			C.write X + 40.0, Y0 + 204.0, "Or, with your accounts on another computer that syncs: copy the sync code from"
+			C.write X + 40.0, Y0 + 226.0, "Cabweb's Sync page there, and join it here."
+			button X + 40.0, Y0 + 256.0, 180.0, "sync", "Join your sync", false, JOIN_SYNC, 0, ""
+			button X + 232.0, Y0 + 256.0, 180.0, "camera", "Scan its QR code", false, SCAN_SYNC, 0, ""
+		}
+		if JoinSaid.length > 0 {
+			C.set_font "Sans 14"
+			C.set_color joined_well ? SUBTEXT : DANGER
+			C.write X + 40.0, Y0 + (sync.server.length == 0 ? 312.0 : 204.0), JoinSaid
+		}
 	}
 
 	void draw_message {
@@ -1769,6 +1834,30 @@ object cabmail : gui.window {
 		}
 		Y += 20.0
 		button 24.0, Y, W - 48.0, "account", "Add an account", true, ADD_ACCOUNT, 0, ""
+		if sync.server.length == 0 {
+			Y += 64.0
+			C.set_font "Sans 14"
+			C.set_color SUBTEXT
+			for Line in mail.wrapped C, "Or, with your accounts on another computer that syncs: in Cabweb's Sync page, copy the sync code, then join it here (or scan its QR code from another screen).", W - 48.0 {
+				C.write 24.0, Y, Line
+				Y += 22.0
+			}
+			Y += 12.0
+			button 24.0, Y, W - 48.0, "sync", "Join your sync", false, JOIN_SYNC, 0, ""
+			Y += 56.0
+			button 24.0, Y, W - 48.0, "camera", "Scan its QR code", false, SCAN_SYNC, 0, ""
+			Y += 56.0
+		} else {
+			Y += 64.0
+		}
+		if JoinSaid.length > 0 {
+			C.set_font "Sans 14"
+			C.set_color joined_well ? SUBTEXT : DANGER
+			for Line in mail.wrapped C, JoinSaid, W - 48.0 {
+				C.write 24.0, Y, Line
+				Y += 22.0
+			}
+		}
 	}
 
 	// a finger drawn up or down: the list, or the message, scrolled
@@ -1835,6 +1924,11 @@ object cabmail : gui.window {
 			check_all
 		} else if Z.Kind == ACCOUNTS || Z.Kind == ADD_ACCOUNT {
 			open_accounts
+		} else if Z.Kind == JOIN_SYNC {
+			join_sync gui.clipboard
+		} else if Z.Kind == SCAN_SYNC {
+			Scan.begin
+			Scanning = true
 		} else if Z.Kind == FOLDER {
 			if Z.Index < 0 {
 				show_folder -1, ""
