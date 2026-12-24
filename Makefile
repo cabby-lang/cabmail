@@ -49,11 +49,12 @@ install: cabmail
 	install -m644 cabmail.desktop $(DESTDIR)$(PREFIX)/share/applications/cabmail.desktop
 ifeq ($(shell uname -s),Darwin)
 	@# (on a Mac: CabMail.app in Applications, opened from Launchpad and the Dock)
-	$(MAKE) CabMail.app
-	mkdir -p $(DESTDIR)$(APPLICATIONS)
-	rm -rf $(DESTDIR)$(APPLICATIONS)/CabMail.app
-	cp -R CabMail.app $(DESTDIR)$(APPLICATIONS)/CabMail.app
-	@echo "CabMail is in $(APPLICATIONS): open it from Launchpad or Spotlight (and keep it in the Dock)"
+	@# (with a Cabby that has cabby-mac-app, 1.114 or newer: else said, and left)
+	@if command -v $(CABBY_MAC_APP) > /dev/null 2>&1; then \
+		$(MAKE) CabMail.app && mkdir -p $(DESTDIR)$(APPLICATIONS) && rm -rf $(DESTDIR)$(APPLICATIONS)/CabMail.app && \
+		cp -R CabMail.app $(DESTDIR)$(APPLICATIONS)/CabMail.app && \
+		echo "CabMail is in $(APPLICATIONS): open it from Launchpad or Spotlight (and keep it in the Dock)"; \
+	else echo "No CabMail.app: this Cabby hasn't cabby-mac-app (it's in 1.114 and newer)"; fi
 endif
 
 uninstall:
