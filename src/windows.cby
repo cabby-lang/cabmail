@@ -74,6 +74,10 @@ object writer : gui.window {
 		SubjectRow.add_label "Subject"
 		Subject = SubjectRow.add_entry
 		Subject.on_change titled
+		// (addresses: a phone's keyboard for them, with nothing corrected)
+		To.set_input "email"
+		Cc.set_input "email"
+		Bcc.set_input "email"
 		Body = add_text_area
 		Files = add_label ""
 		add_shortcut "Ctrl+Return", send_pressed
@@ -146,7 +150,26 @@ object writer : gui.window {
 			hide
 			return
 		}
-		Note.set_text "It didn't go: " + Problem
+		// (on a phone, in lines that fit across it: one ran off the side)
+		str Said = "It didn't go: " + Problem
+		if gui.one_window {
+			str Wrapped
+			long LineLen = 0
+			for Word in Said.split " " {
+				if Wrapped.length == 0 {
+					Wrapped = Word.copy
+					LineLen = Word.length
+				} else if LineLen + Word.length + 1 > 40 {
+					Wrapped = Wrapped + "\n" + Word
+					LineLen = Word.length
+				} else {
+					Wrapped = Wrapped + " " + Word
+					LineLen = LineLen + Word.length + 1
+				}
+			}
+			Said = Wrapped.copy
+		}
+		Note.set_text Said
 		SendButton.set_enabled true
 	}
 
@@ -239,6 +262,7 @@ object accounts_window : gui.window {
 		add_separator
 		if gui.one_window {
 			build_for_a_phone
+			kinds_of_text
 			return
 		}
 		add_label "Add an account, or change the one picked"
@@ -260,6 +284,7 @@ object accounts_window : gui.window {
 		R5.add_label "Sent through (SMTP)"
 		Smtp = R5.add_entry
 		SmtpPort = R5.add_entry
+		kinds_of_text
 		add_label "Signature"
 		Signature = add_text_area
 		AddButton = add_button "Add"
@@ -287,6 +312,19 @@ object accounts_window : gui.window {
 		for I in NoteLines.length {
 			NoteLines[I].set_text I < Lines.length ? Lines[I].copy : ""
 		}
+	}
+
+	// what each box is for: the password hidden, and on a phone a keyboard
+	// that doesn't correct, capitalize or suggest what's typed into them
+	// (which had changed the password as it was typed)
+	void kinds_of_text {
+		Address.set_input "email"
+		Password.set_input "password"
+		Name.set_input "name"
+		Imap.set_input "plain"
+		Smtp.set_input "plain"
+		ImapPort.set_input "number"
+		SmtpPort.set_input "number"
 	}
 
 	void build_for_a_phone {
