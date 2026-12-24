@@ -48,6 +48,7 @@ const int TOP = 52          // the bar
 const int FOLDERS = 210     // the folders' card
 const int LIST = 390        // the messages' card
 const int ROW = 60          // a message in the list
+const double BIGGER = 1.3   // on a phone: the list's words and rows, so much bigger
 const int FOLDER_ROW = 32
 const int PAD = 14
 const int WIDE_ENOUGH = 980 // narrower: the list, or the message, not both
@@ -1398,7 +1399,7 @@ object cabmail : gui.window {
 		C.clip 0.0, Y0, Fw, H
 		// every inbox
 		folder_row Y, "inbox", "All inboxes", unread_inboxes, ViewAcc < 0 && ViewFolder.length == 0, -1
-		Y += (double)FOLDER_ROW + 2.0
+		Y += folder_h + 2.0
 		for A in Accounts.length {
 			C.set_font "Sans Bold 11"
 			C.set_color SUBTEXT
@@ -1410,7 +1411,7 @@ object cabmail : gui.window {
 					str Icon = Folders[I].Kind == "inbox" ? "inbox" : (Folders[I].Kind == "sent" ? "send" : (Folders[I].Kind == "drafts" ? "drafts" : (Folders[I].Kind == "archive" ? "archive" : (Folders[I].Kind == "junk" ? "junk" : (Folders[I].Kind == "bin" ? "trash" : "folder")))))
 					long Count = Folders[I].Kind == "sent" || Folders[I].Kind == "bin" || Folders[I].Kind == "archive" ? 0 : Folders[I].Unread
 					folder_row Y, Icon, mail.folder_title(Folders[I]), Count, ViewAcc == (int)A && ViewFolder == Folders[I].Name, (int)I
-					Y += (double)FOLDER_ROW + 2.0
+					Y += folder_h + 2.0
 				}
 			}
 		}
@@ -1427,19 +1428,38 @@ object cabmail : gui.window {
 		bool On = lit FOLDER, Index
 		if Chosen || On {
 			C.set_color Chosen ? ACCENT.copy : BORDER.copy
-			C.fill_round_rectangle X, Y, W, (double)FOLDER_ROW, look.control_radius
+			C.fill_round_rectangle X, Y, W, folder_h, look.control_radius
 		}
 		str Ink = Chosen ? ON_ACCENT.copy : TEXT.copy
-		look.icon C, Icon, X + 8.0, Y + 7.0, 18.0, Chosen ? ON_ACCENT.copy : SUBTEXT.copy
-		C.set_font Chosen ? "Sans Bold 13" : "Sans 13"
+		double Big = Phone ? BIGGER : 1.0
+		look.icon C, Icon, X + 8.0, Y + 7.0 * Big, 18.0 * Big, Chosen ? ON_ACCENT.copy : SUBTEXT.copy
+		C.set_font Chosen ? bold_of(13) : font_of(13)
 		C.set_color Ink
-		C.write X + 34.0, Y + 8.0, look.fitted(C, Title, W - 80.0)
+		C.write X + 10.0 + 24.0 * Big, Y + 8.0 * Big, look.fitted(C, Title, W - 80.0)
 		if Count > 0 {
 			str N = Count.text
 			C.set_color Chosen ? ON_ACCENT.copy : SUBTEXT.copy
-			C.write X + W - 10.0 - C.text_width(N), Y + 8.0, N
+			C.write X + W - 10.0 - C.text_width(N), Y + 8.0 * Big, N
 		}
-		zone_at FOLDER, Index, "", X, Y, W, (double)FOLDER_ROW
+		zone_at FOLDER, Index, "", X, Y, W, folder_h
+	}
+
+	// ---- on a phone, held further from the eyes and tapped with a finger:
+	// the list's words, and its rows, bigger
+	double row_h const {
+		return Phone ? (double)ROW * BIGGER : (double)ROW
+	}
+
+	double folder_h const {
+		return Phone ? (double)FOLDER_ROW * BIGGER : (double)FOLDER_ROW
+	}
+
+	str font_of int Size const {
+		return "Sans " + (Phone ? (int)((double)Size * BIGGER + 0.5) : Size).text
+	}
+
+	str bold_of int Size const {
+		return "Sans Bold " + (Phone ? (int)((double)Size * BIGGER + 0.5) : Size).text
 	}
 
 	void draw_list {
@@ -1451,15 +1471,16 @@ object cabmail : gui.window {
 		look.card_edged C, X, Y0, W, H, E
 		C.clip X + 2.0, Y0 + 2.0, W - 4.0, H - 4.0
 		if Shown.length == 0 {
-			C.set_font "Sans 13"
+			C.set_font font_of(13)
 			C.set_color SUBTEXT
 			str Said = Loading ? "Fetching…" : (Typed.length > 0 ? "Nothing here matches “" + Typed + "”" : "Nothing in this folder")
 			look.write_centered C, X + W / 2.0, Y0 + 40.0, Said
 		}
 		double Y = Y0 + 6.0 - ListScroll
 		bool Many = ViewAcc < 0 && Accounts.length > 1
+		double Big = Phone ? BIGGER : 1.0
 		for S in Shown.length {
-			if Y + (double)ROW >= Y0 && Y <= Y0 + H {
+			if Y + row_h >= Y0 && Y <= Y0 + H {
 				mail M = Listed[Shown[S]].copy
 				bool Chosen = Shown[S] == Open
 				bool Here = (int)S == Cursor
@@ -1468,11 +1489,11 @@ object cabmail : gui.window {
 					if Chosen && Here {
 						C.set_color FIELD
 					}
-					C.fill_round_rectangle X + 6.0, Y, W - 12.0, (double)ROW - 2.0, look.control_radius
+					C.fill_round_rectangle X + 6.0, Y, W - 12.0, row_h - 2.0, look.control_radius
 					if Here && !Chosen {
 						C.set_color ACCENT
 						C.set_line_width 1.5
-						C.round_rectangle X + 6.5, Y + 0.5, W - 13.0, (double)ROW - 3.0, look.control_radius
+						C.round_rectangle X + 6.5, Y + 0.5, W - 13.0, row_h - 3.0, look.control_radius
 					}
 				}
 				int Size = S < ThreadSize.length ? ThreadSize[S] : 1
@@ -1480,40 +1501,40 @@ object cabmail : gui.window {
 				M.Seen = !Unread
 				if !M.Seen {
 					C.set_color ACCENT
-					C.fill_circle X + 18.0, Y + 16.0, 4.0
+					C.fill_circle X + 18.0, Y + 16.0 * Big, 4.0 * Big
 				}
 				str When = mail.when_text M.When
-				C.set_font "Sans 12"
+				C.set_font font_of(12)
 				double Ww = C.text_width When
 				C.set_color SUBTEXT
-				C.write X + W - 18.0 - Ww, Y + 10.0, When
-				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+				C.write X + W - 18.0 - Ww, Y + 10.0 * Big, When
+				C.set_font M.Seen ? font_of(13) : bold_of(13)
 				C.set_color TEXT
 				str Who = Many ? M.Name + " · " + Accounts[M.Acc].Name : M.Name.copy
 				// (a conversation: how many there are in it, in a little pill)
 				double Pill = 0.0
 				str Count = Size.text
 				if Size > 1 {
-					C.set_font "Sans Bold 11"
+					C.set_font bold_of(11)
 					Pill = C.text_width(Count) + 14.0
-					C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+					C.set_font M.Seen ? font_of(13) : bold_of(13)
 				}
 				str Shown2 = look.fitted C, Who, W - 60.0 - Ww - Pill
-				C.write X + 30.0, Y + 9.0, Shown2
+				C.write X + 30.0, Y + 9.0 * Big, Shown2
 				if Size > 1 {
 					double Px = X + 34.0 + C.text_width(Shown2)
 					C.set_color BORDER
-					C.fill_round_rectangle Px, Y + 9.0, Pill, 18.0, 9.0
-					C.set_font "Sans Bold 11"
+					C.fill_round_rectangle Px, Y + 9.0 * Big, Pill, 18.0 * Big, 9.0 * Big
+					C.set_font bold_of(11)
 					C.set_color SUBTEXT
-					C.write Px + 7.0, Y + 11.0, Count
+					C.write Px + 7.0, Y + 11.0 * Big, Count
 				}
-				C.set_font M.Seen ? "Sans 13" : "Sans Bold 13"
+				C.set_font M.Seen ? font_of(13) : bold_of(13)
 				C.set_color M.Seen ? SUBTEXT.copy : TEXT.copy
-				C.write X + 30.0, Y + 31.0, look.fitted(C, M.Subject, W - 48.0)
-				zone_at MESSAGE, (int)S, "", X + 6.0, Y, W - 12.0, (double)ROW - 2.0
+				C.write X + 30.0, Y + 31.0 * Big, look.fitted(C, M.Subject, W - 48.0)
+				zone_at MESSAGE, (int)S, "", X + 6.0, Y, W - 12.0, row_h - 2.0
 			}
-			Y += (double)ROW
+			Y += row_h
 		}
 		C.unclip
 	}
@@ -1702,7 +1723,8 @@ object cabmail : gui.window {
 			Foot -= 8.0
 		}
 		C.clip L, Y, Inner, Foot - Y
-		C.set_font "Sans 14"
+		C.set_font font_of(14)
+		double LineH = Phone ? 22.0 * BIGGER : 22.0
 		if !Opened.is_lookup {
 			C.set_color SUBTEXT
 			C.write L, Y, Loading ? "Fetching…" : ""
@@ -1720,7 +1742,7 @@ object cabmail : gui.window {
 					C.set_color Line.starts_with(">") ? SUBTEXT.copy : TEXT.copy
 					C.write L, Ty, Line
 				}
-				Ty += 22.0
+				Ty += LineH
 			}
 		}
 		C.unclip
@@ -1873,7 +1895,7 @@ object cabmail : gui.window {
 			}
 		} else {
 			ListScroll -= Dy
-			double Most = (double)(Shown.length * ROW) - body_h + 90.0
+			double Most = (double)Shown.length * row_h - body_h + 90.0
 			if ListScroll > Most {
 				ListScroll = Most
 			}
@@ -1981,7 +2003,7 @@ object cabmail : gui.window {
 			}
 		} else if (double)C.mouse_x >= list_x {
 			ListScroll -= Step
-			double Most = (double)(Shown.length * ROW) - body_h + 12.0
+			double Most = (double)Shown.length * row_h - body_h + 12.0
 			if ListScroll > Most {
 				ListScroll = Most
 			}
@@ -2064,11 +2086,11 @@ object cabmail : gui.window {
 			Cursor = (int)Shown.length - 1
 		}
 		// (kept in sight)
-		double Top = (double)(Cursor * ROW)
+		double Top = (double)Cursor * row_h
 		if Top < ListScroll {
 			ListScroll = Top
-		} else if Top + (double)ROW > ListScroll + body_h - 12.0 {
-			ListScroll = Top + (double)ROW - body_h + 12.0
+		} else if Top + row_h > ListScroll + body_h - 12.0 {
+			ListScroll = Top + row_h - body_h + 12.0
 		}
 		if wide {
 			open_message Shown[Cursor]
