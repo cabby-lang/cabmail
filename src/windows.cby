@@ -47,15 +47,17 @@ object writer : gui.window {
 		set_size 720, 620
 		set_background "@card"
 		gui.row Top = add_row
+		bool Phone = gui.one_window
 		SendButton = Top.add_button "Send"
 		SendButton.on_click send_pressed
-		gui.button Attach = Top.add_button "Attach a file"
+		gui.button Attach = Top.add_button Phone ? "Attach" : "Attach a file"
 		Attach.on_click attach_pressed
-		gui.button Keep = Top.add_button "Keep as a draft"
+		gui.button Keep = Top.add_button Phone ? "Keep" : "Keep as a draft"
 		Keep.on_click keep_pressed
 		gui.button Discard = Top.add_button "Discard"
 		Discard.on_click discard_pressed
-		Note = Top.add_label ""
+		// (on a phone, what's said goes under the buttons: there's no room beside them)
+		Note = Phone ? add_label("") : Top.add_label("")
 		gui.row FromRow = add_row
 		FromRow.add_label "From"
 		From = FromRow.add_choice
@@ -235,6 +237,10 @@ object accounts_window : gui.window {
 		RemoveButton = add_button "Remove this account"
 		RemoveButton.on_click remove_pressed
 		add_separator
+		if gui.one_window {
+			build_for_a_phone
+			return
+		}
 		add_label "Add an account, or change the one picked"
 		gui.row R1 = add_row
 		R1.add_label "Email address"
@@ -266,10 +272,92 @@ object accounts_window : gui.window {
 		show_accounts
 	}
 
+	// On a phone: each thing's name above its box, a server and its port
+	// side by side, and what's said in short lines (a label's one line)
+	list gui.label SyncLines
+	list gui.label NoteLines
+
+	// what's said under Add: in short lines, on a phone
+	void say_note const str &Text {
+		if NoteLines.length == 0 {
+			Note.set_text Text
+			return
+		}
+		list str Lines = short_lines Text, 44
+		for I in NoteLines.length {
+			NoteLines[I].set_text I < Lines.length ? Lines[I].copy : ""
+		}
+	}
+
+	void build_for_a_phone {
+		add_label "Add an account, or change the one picked"
+		add_label "Email address"
+		Address = add_entry
+		Address.on_change typed_address
+		add_label "Password"
+		Password = add_entry
+		add_label "Called"
+		Name = add_entry
+		add_label "Mail from (IMAP): server, port"
+		gui.row R4 = add_row
+		Imap = R4.add_entry
+		ImapPort = R4.add_entry
+		add_label "Sent through (SMTP): server, port"
+		gui.row R5 = add_row
+		Smtp = R5.add_entry
+		SmtpPort = R5.add_entry
+		add_label "Signature"
+		Signature = add_text_area
+		AddButton = add_button "Add"
+		AddButton.on_click add_pressed
+		Note = add_label ""
+		NoteLines.add Note.copy
+		gui.label Second = add_label ""
+		NoteLines.add Second
+		say_note "The servers are found from the address."
+		add_separator
+		for I in 3 {
+			gui.label Line = add_label ""
+			SyncLines.add Line
+		}
+		SyncSaid = SyncLines[0].copy
+		Made = true
+		show_sync
+		show_accounts
+	}
+
+	// Text in lines of at most Most letters, broken between words
+	list str short_lines const str &Text, int Most const {
+		list str Lines
+		str Line
+		for Word in Text.split " " {
+			if Line.length > 0 && Line.length + Word.length + 1 > Most {
+				Lines.add Line.copy
+				Line = ""
+			}
+			Line = Line.length > 0 ? Line + " " + Word : Word.copy
+		}
+		if Line.length > 0 {
+			Lines.add Line.copy
+		}
+		return Lines
+	}
+
+	void show_sync {
+		if SyncLines.length == 0 {
+			SyncSaid.set_text SyncText
+			return
+		}
+		list str Lines = short_lines SyncText, 44
+		for I in SyncLines.length {
+			SyncLines[I].set_text I < Lines.length ? Lines[I].copy : ""
+		}
+	}
+
 	void say_sync const str &Text {
 		SyncText = Text.copy
 		if Made {
-			SyncSaid.set_text Text
+			show_sync
 		}
 	}
 
@@ -306,7 +394,7 @@ object accounts_window : gui.window {
 		SmtpPort.set_text A.SmtpPort.text
 		Signature.set_text A.Signature
 		AddButton.set_text "Save"
-		Note.set_text "A password left empty stays as it is."
+		say_note "A password left empty stays as it is."
 	}
 
 	// the servers guessed as the address is typed
@@ -321,13 +409,13 @@ object accounts_window : gui.window {
 		Smtp.set_text A.SmtpHost
 		SmtpPort.set_text A.SmtpPort.text
 		str Hint = accounts.password_hint A
-		Note.set_text Hint.length > 0 ? Hint : "The servers are found from the address. The password's kept in your desktop's keyring."
+		say_note Hint.length > 0 ? Hint : "The servers are found from the address. The password's kept in your desktop's keyring."
 	}
 
 	void add_pressed {
 		str Typed = Address.text.trim
 		if !Typed.contains("@") {
-			Note.set_text "That isn't an email address."
+			say_note "That isn't an email address."
 			return
 		}
 		account A = accounts.guess Typed
@@ -348,10 +436,10 @@ object accounts_window : gui.window {
 			PendingPassword = accounts.password Pending.Address
 		}
 		if PendingPassword.length == 0 {
-			Note.set_text "What's its password?"
+			say_note "What's its password?"
 			return
 		}
-		Note.set_text "Checking it can log in…"
+		say_note "Checking it can log in…"
 		AddButton.set_enabled false
 		Asked = "add"
 	}
@@ -360,10 +448,10 @@ object accounts_window : gui.window {
 	void checked const str &Problem {
 		AddButton.set_enabled true
 		if Problem.length > 0 {
-			Note.set_text Problem
+			say_note Problem
 			return
 		}
-		Note.set_text "Added: " + Pending.Address
+		say_note "Added: " + Pending.Address
 		Address.set_text ""
 		Password.set_text ""
 		Signature.set_text ""

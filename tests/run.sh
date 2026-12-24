@@ -76,6 +76,19 @@ run "press 1 70 230; wait 50; $fetched $(shot sent) press 1 70 262; wait 50; $fe
 ok "the window: other folders"
 CABMAIL_SIZE=760x700 CABBY_GUI_SCRIPT="wait 100; $fetched $(shot narrow) press 1 420 110; wait 50; $fetched $(shot narrow-opened) key escape; wait 50; close" "$MAIL" >"$WORK/log" 2>&1 || fail "the window, narrow"
 ok "the window, narrow: the list, or the message"
+CABBY_GUI_PHONE=412x860 CABBY_GUI_SCRIPT="wait 100; $fetched $(shot phone) press 1 28 26; wait 50; $(shot phone-folders) press 1 400 500; wait 50; press 1 200 100; wait 50; $fetched $(shot phone-opened) press 1 28 26; wait 50; press 1 376 26; wait 50; $(shot phone-accounts) press-key Escape; wait 50; $(shot phone-back) press 1 360 800; wait 50; $(shot phone-writing) press-key Escape; wait 50; close" "$MAIL" >"$WORK/log" 2>&1 || fail "the window, on a phone"
+ok "on a phone"
+
+# kept on this computer: the list, shown with the server gone, and a
+# message read before, opened without it
+ls "$HOME/.cache/cabmail/tom@example.com/lists/"*.json >/dev/null 2>&1 || fail "the lists kept: $(ls -R "$HOME/.cache" 2>&1)"
+ls "$HOME/.cache/cabmail/tom@example.com/messages/"*.json >/dev/null 2>&1 || fail "the messages read, kept: $(ls -R "$HOME/.cache" 2>&1)"
+for P in $SERVERS; do kill "$P" 2>/dev/null || true; done
+SERVERS=
+CABMAIL_TELL=1 CABBY_GUI_SCRIPT="wait 100; pause 300; wait 100; press 1 420 110; wait 50; $(shot kept) close" "$MAIL" >"$WORK/log" 2>&1 || fail "the window, with the server gone"
+grep -q "^listed: [1-9]" "$WORK/log" || fail "the list kept, shown with the server gone: $(cat "$WORK/log")"
+grep -q "^opened, as it was kept: " "$WORK/log" || fail "a message read before, opened as it was kept: $(cat "$WORK/log")"
+ok "kept on this computer: the list, and a message read before, with the server gone"
 
 # 3. with no accounts: the welcome, and the accounts' window
 rm "$CABMAIL_CONFIG/accounts.json"

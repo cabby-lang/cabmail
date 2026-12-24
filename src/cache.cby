@@ -1,0 +1,124 @@
+// cache.cby -- what's been fetched, kept on this computer so it's shown at
+// once: each folder's list of messages, and the messages read. The mail is
+// still the provider's; this is only a copy to show while the server's
+// asked again (a list's always fetched again; a message read before, and
+// already marked read, isn't).
+//
+// It's in $XDG_CACHE_HOME/cabmail (~/.cache/cabmail), a folder for each
+// account, and can be deleted whenever: it's fetched again.
+
+use files
+use directories
+use shell
+
+// the cache's folder ($CABMAIL_CACHE, for the tests)
+str cache.folder {
+	if shell.has "CABMAIL_CACHE" {
+		return shell.get "CABMAIL_CACHE"
+	}
+	str Base = shell.has("XDG_CACHE_HOME") ? shell.get("XDG_CACHE_HOME") : directories.home + "/.cache"
+	return Base + "/cabmail"
+}
+
+// a name as a file's: letters, digits, dots and dashes kept, the rest "_"
+str cache.safe const str &Name {
+	str Out
+	for I in Name.length {
+		str Ch = Name[I to I]
+		bool Fine = (Ch >= "a" && Ch <= "z") || (Ch >= "A" && Ch <= "Z") || (Ch >= "0" && Ch <= "9") || Ch == "." || Ch == "-" || Ch == "@"
+		Out += Fine ? Ch : "_"
+	}
+	return Out
+}
+
+str cache.account_folder const str &Address {
+	return cache.folder + "/" + cache.safe(Address)
+}
+
+// a folder's list, as the postman gave it ("" if none's kept)
+str cache.list_of const str &Address, const str &Folder {
+	str Path = cache.account_folder(Address) + "/lists/" + cache.safe(Folder) + ".json"
+	if !files.exists(Path) {
+		return ""
+	}
+	str Text = files.read Path else {
+		return ""
+	}
+	return Text
+}
+
+void cache.keep_list const str &Address, const str &Folder, const str &Out {
+	str Dir = cache.account_folder(Address) + "/lists"
+	directories.make Dir else {
+		return
+	}
+	files.write Dir + "/" + cache.safe(Folder) + ".json", Out else {
+		return
+	}
+}
+
+const int MOST_KEPT = 600   // messages kept for an account: past that, they're forgotten and kept afresh
+
+// a message read before ("" if it isn't kept)
+str cache.message const str &Address, const str &Folder, long Uid {
+	str Path = cache.account_folder(Address) + "/messages/" + cache.safe(Folder) + "-" + Uid.text + ".json"
+	if !files.exists(Path) {
+		return ""
+	}
+	str Text = files.read Path else {
+		return ""
+	}
+	return Text
+}
+
+void cache.keep_message const str &Address, const str &Folder, long Uid, const str &Out {
+	str Dir = cache.account_folder(Address) + "/messages"
+	directories.make Dir else {
+		return
+	}
+	list str Kept = directories.list Dir else {
+		return
+	}
+	if Kept.length >= MOST_KEPT {
+		for Name in Kept {
+			files.delete Dir + "/" + Name else {
+				continue
+			}
+		}
+	}
+	files.write Dir + "/" + cache.safe(Folder) + "-" + Uid.text + ".json", Out else {
+		return
+	}
+}
+
+// a message gone from the folder (moved, deleted): its copy too
+void cache.forget_message const str &Address, const str &Folder, long Uid {
+	str Path = cache.account_folder(Address) + "/messages/" + cache.safe(Folder) + "-" + Uid.text + ".json"
+	if files.exists Path {
+		files.delete Path else {
+			return
+		}
+	}
+}
+
+// an account removed: everything of its
+void cache.forget_account const str &Address {
+	str Dir = cache.account_folder Address
+	list str Subs = {"lists", "messages"}
+	for Sub in Subs {
+		str In = Dir + "/" + Sub
+		if directories.exists In {
+			list str Names = directories.list In else {
+				continue
+			}
+			for Name in Names {
+				files.delete In + "/" + Name else {
+					continue
+				}
+			}
+			directories.remove In else {
+				continue
+			}
+		}
+	}
+}

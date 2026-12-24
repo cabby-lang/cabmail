@@ -31,6 +31,11 @@ find it from anywhere.
 Narrower than 980 pixels, the list and the message take turns: Back (or
 Escape) goes from the message to the list.
 
+What's been fetched is kept on this computer, so it shows at once when
+CabMail opens, and when you open a folder or a message you've read before,
+even with no connection. Each folder is still fetched again. The copy can
+be deleted whenever you like; it's fetched again.
+
 ## Your accounts on your other computers
 
 If Cabweb syncs on this computer (its Sync page), CabMail syncs your
@@ -50,6 +55,7 @@ server to a Cabweb from 22 December 2026 or newer.
 | Your accounts (no passwords) | `~/.config/cabmail/accounts.json` |
 | Accounts you've removed, for syncing | `~/.config/cabmail/removed.json` |
 | Passwords | your desktop's keyring (`cabmail`, `password ADDRESS`) |
+| What's been fetched (folders' lists, messages read) | `~/.cache/cabmail` |
 
 ## Building
 
@@ -77,6 +83,13 @@ that needs, and how to put an app on a phone.
 CI builds the app on every pull request and runs it in Android's emulator.
 It keeps the app as `cabmail-android`, under the run's Artifacts, so it can
 be downloaded straight onto a phone and opened there.
+
+On a phone, the bar along the top has the folders (☰, which slides them
+out from the left), the folder's name, **Check now** and **Accounts**. The
+message list fills the screen, with **Write** at the bottom on the right.
+Tap a message to read it, with Reply, Reply all, Forward, Archive and Bin
+along its top. Drag a finger to scroll. The phone's Back goes back: from
+the message, from the folders, from the Accounts or writing screen.
 
 On the phone, CabMail keeps its accounts and the passwords for them in the
 app's own folder, where no other app can reach them.
