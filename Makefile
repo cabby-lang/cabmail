@@ -33,14 +33,36 @@ check:
 test: cabmail
 	tests/run.sh ./cabmail
 
+# CabMail as a Mac app (CabMail.app: its icon in Launchpad, the Dock and
+# Spotlight), made by Cabby's cabby-mac-app; make install on a Mac puts it
+# in /Applications (APPLICATIONS=~/Applications: your own alone)
+APPLICATIONS ?= /Applications
+# (beside the cabby it's built with, if that's Cabby's own folder; else installed)
+CABBY_MAC_APP ?= $(if $(wildcard $(dir $(CABBY))tools/cabby-mac-app),$(dir $(CABBY))tools/cabby-mac-app,cabby-mac-app)
+CabMail.app: cabmail data/cabmail-icon.svg
+	$(CABBY_MAC_APP) CabMail ./cabmail data/cabmail-icon.svg --camera "To scan a sync code's QR code."
+
 install: cabmail
-	install -Dm755 cabmail $(DESTDIR)$(PREFIX)/bin/cabmail
-	install -Dm644 cabmail.desktop $(DESTDIR)$(PREFIX)/share/applications/cabmail.desktop
+	mkdir -p $(dir $(DESTDIR)$(PREFIX)/bin/cabmail)
+	install -m755 cabmail $(DESTDIR)$(PREFIX)/bin/cabmail
+	mkdir -p $(dir $(DESTDIR)$(PREFIX)/share/applications/cabmail.desktop)
+	install -m644 cabmail.desktop $(DESTDIR)$(PREFIX)/share/applications/cabmail.desktop
+ifeq ($(shell uname -s),Darwin)
+	@# (on a Mac: CabMail.app in Applications, opened from Launchpad and the Dock)
+	@# (with a Cabby that has cabby-mac-app, 1.114 or newer: else said, and left)
+	@if command -v $(CABBY_MAC_APP) > /dev/null 2>&1; then \
+		$(MAKE) CabMail.app && mkdir -p $(DESTDIR)$(APPLICATIONS) && rm -rf $(DESTDIR)$(APPLICATIONS)/CabMail.app && \
+		cp -R CabMail.app $(DESTDIR)$(APPLICATIONS)/CabMail.app && \
+		echo "CabMail is in $(APPLICATIONS): open it from Launchpad or Spotlight (and keep it in the Dock)"; \
+	else echo "No CabMail.app: this Cabby hasn't cabby-mac-app (it's in 1.114 and newer)"; fi
+endif
 
 uninstall:
+	rm -rf $(DESTDIR)$(APPLICATIONS)/CabMail.app
 	rm -f $(DESTDIR)$(PREFIX)/bin/cabmail $(DESTDIR)$(PREFIX)/share/applications/cabmail.desktop
 
 clean:
 	rm -f cabmail
+	rm -rf CabMail.app
 
 .PHONY: all check test install uninstall clean
