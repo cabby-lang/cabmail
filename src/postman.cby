@@ -72,15 +72,26 @@ object postman : threads.worker {
 			json All = json.list
 			for Name in Box.folders {
 				Box.open_folder Name
+				if Box.failed {
+					break
+				}
 				json F = json.lookup
 				F["name"] = Name.copy
 				F["unread"] = Box.unread_count
 				All.add F
 			}
+			if Box.failed {
+				Problem = said Box.error
+				return
+			}
 			Out = All.text
 			return
 		}
 		Box.open_folder Folder
+		if Box.failed {
+			Problem = said Box.error
+			return
+		}
 		if Job == "list" {
 			json All = json.list
 			for M in Box.latest_headers Most {
@@ -96,6 +107,10 @@ object postman : threads.worker {
 			Out = All.text
 		} else if Job == "open" {
 			emails.received M = Box.message Uid
+			if Box.failed {
+				Problem = said Box.error
+				return
+			}
 			json J = summary M
 			J["cc"] = M.cc
 			J["references"] = M.header "References"
@@ -117,6 +132,10 @@ object postman : threads.worker {
 			}
 		} else if Job == "attachment" {
 			emails.received M = Box.message Uid
+			if Box.failed {
+				Problem = said Box.error
+				return
+			}
 			if Which < 0 || Which >= M.attachments || !M.save_attachment(Which, To) {
 				Problem = "It couldn't be saved there."
 			}
@@ -134,6 +153,11 @@ object postman : threads.worker {
 			Box.unflag Uid
 		} else if Job == "unread" {
 			Box.mark_unread Uid
+		}
+		// (the connection dropped part way: what came of it isn't kept)
+		if Box.failed {
+			Out = ""
+			Problem = said Box.error
 		}
 	}
 
@@ -188,6 +212,9 @@ object postman : threads.worker {
 		if A.Plain {
 			Box.set_unencrypted
 		}
+		// (a connection that drops part way, as a phone's does as it sleeps
+		// or changes network: said, the job not done, not CabMail stopped)
+		Box.report_failures
 		return Box
 	}
 
