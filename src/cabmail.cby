@@ -1298,6 +1298,11 @@ object cabmail : gui.window {
 
 	void zone_at int Kind, int Index, const str &Does, double X, double Y, double W, double H {
 		Zones.add zone{.Kind = Kind, .Index = Index, .Does = Does.copy, .X = X, .Y = Y, .W = W, .H = H}
+		// (lit with the mouse over it: it does something when clicked; not
+		// the search field, or what's behind the folders)
+		if Kind != SEARCH && Kind != AWAY {
+			C.clickable X, Y, W, H
+		}
 	}
 
 	// whether the zone at Zones' place I is lit (the mouse is over it)
